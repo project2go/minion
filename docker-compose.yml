@@ -1,0 +1,61 @@
+# Local development stack: Kafka + Postgres + the agent.
+# Not a production topology -- single broker, no auth, no persistence tuning.
+services:
+  kafka:
+    image: bitnami/kafka:3.7
+    environment:
+      KAFKA_CFG_NODE_ID: "0"
+      KAFKA_CFG_PROCESS_ROLES: controller,broker
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+      ALLOW_PLAINTEXT_LISTENER: "yes"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: minion
+      POSTGRES_USER: minion
+      POSTGRES_DB: minion
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U minion"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minion:
+    build: .
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      MINION_LLM__API_KEY: ${MINION_LLM__API_KEY:?set MINION_LLM__API_KEY}
+      MINION_LLM__BASE_URL: ${MINION_LLM__BASE_URL:-https://api.openai.com/v1}
+      MINION_LLM__PRIMARY_MODEL: ${MINION_LLM__PRIMARY_MODEL:-gpt-5.2}
+      MINION_KAFKA__ENABLED: "true"
+      MINION_KAFKA__BROKERS: kafka:9092
+      MINION_KAFKA__PUBLISH_HEARTBEAT: "true"
+      MINION_SERVER__ENABLED: "true"
+      # Read-only role is the right posture here; this dev URL is not one.
+      MINION_TOOLS__DATABASE_URL: postgres://minion:minion@postgres/minion
+      MINION_OBSERVABILITY__JSON_LOGS: "true"
+    command: ["serve", "--api", "--kafka"]
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+    healthcheck:
+      # No shell in the image, so the binary checks itself.
+      test: ["CMD", "/minion", "check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3

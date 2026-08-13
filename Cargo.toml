@@ -1,0 +1,143 @@
+[package]
+name = "minion"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Headless, agentic tool-calling runtime: an LLM ReAct loop with Kafka/REST/Cron/CLI triggers"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "minion"
+path = "src/main.rs"
+
+# ---------------------------------------------------------------------------
+# Dependencies.
+#
+# Every dependency is feature-scoped as tightly as the crate allows:
+#   * `default-features = false` wherever the crate's defaults pull in bloat.
+#   * rustls everywhere -- no OpenSSL/native-tls linkage, so the release binary
+#     stays fully static against musl and the container needs no libssl.
+#   * No TUI/terminal-graphics crates, by design.
+# ---------------------------------------------------------------------------
+[dependencies]
+
+# --- Async runtime -------------------------------------------------------
+# `signal` powers graceful SIGINT/SIGTERM shutdown; `fs` backs the file tool.
+tokio = { version = "1.53", default-features = false, features = [
+    "rt-multi-thread",
+    "macros",
+    "signal",
+    "fs",
+    "sync",
+    "time",
+    "net",
+    "io-util",
+] }
+tokio-util = { version = "0.7", default-features = false }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+async-trait = "0.1"
+
+# --- LLM engine ----------------------------------------------------------
+# rig-core's defaults are already lean: reqwest + derive + rustls (no native-tls).
+rig-core = { version = "0.41", default-features = false, features = [
+    "reqwest",
+    "rustls",
+    "derive",
+] }
+schemars = "1"
+
+# --- Serialization / config ---------------------------------------------
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+figment = { version = "0.10", default-features = false, features = ["env", "toml"] }
+dotenvy = "0.15"
+
+# --- CLI -----------------------------------------------------------------
+clap = { version = "4.6", default-features = false, features = [
+    "std",
+    "derive",
+    "env",
+    "help",
+    "usage",
+    "error-context",
+] }
+
+# --- Streaming (Kafka) ---------------------------------------------------
+# `tokio` feature gives the async StreamConsumer / FutureProducer.
+# SSL/SASL are deliberately OFF: no libsasl2 dependency, smaller static build.
+rdkafka = { version = "0.39", default-features = false, features = [
+    "tokio",
+    "libz",
+] }
+
+# --- Scheduling ----------------------------------------------------------
+tokio-cron-scheduler = { version = "0.15", default-features = false }
+
+# --- HTTP server (triggers + health) ------------------------------------
+axum = { version = "0.8", default-features = false, features = [
+    "http1",
+    "json",
+    "tokio",
+    "query",
+] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+# --- HTTP client (http_request tool) ------------------------------------
+# HTTP/2 is unconditional in reqwest 0.13 (no `http2` feature); `rustls` pulls in
+# rustls-platform-verifier, which reads the image's CA bundle -- hence distroless/cc.
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "rustls",
+    "charset",
+] }
+
+# --- Database (sql_query tool) ------------------------------------------
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring",
+    "any",        # one type-erased code path for both Postgres and SQLite
+    "postgres",
+    "sqlite",
+    "json",
+] }
+
+# --- MCP -----------------------------------------------------------------
+# Official Model Context Protocol Rust SDK. Client side only, with the two
+# transports we expose: child-process (stdio) and streamable HTTP.
+rmcp = { version = "3.1", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
+
+# --- Observability -------------------------------------------------------
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "std",
+    "fmt",
+    "json",
+    "env-filter",
+    "ansi",
+] }
+
+# --- Errors --------------------------------------------------------------
+thiserror = "2"
+anyhow = "1"
+
+[dev-dependencies]
+# Oneshot-drive the axum routers in tests without binding a socket.
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "test-util"] }
+tempfile = "3"
+
+# ---------------------------------------------------------------------------
+# Release profile tuned for a small, fast binary.
+# ---------------------------------------------------------------------------
+[profile.release]
+opt-level = "z"     # optimize for size
+lto = "fat"         # cross-crate inlining + dead code elimination
+codegen-units = 1   # maximum optimization opportunity
+panic = "abort"     # no unwinding tables
+strip = "symbols"   # drop symbol table from the shipped binary
