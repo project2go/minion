@@ -33,13 +33,32 @@ struct TaskMessage {
     prompt: String,
     #[serde(default)]
     correlation_id: Option<String>,
+    /// Optional routing: a worker name or `role:<role>`.
+    #[serde(default)]
+    worker: Option<String>,
 }
 
-/// Turn a raw Kafka payload into the prompt and correlation id for a run.
-pub fn parse_payload(payload: &str) -> (String, Option<String>) {
+/// A task as it arrived on the topic.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ParsedTask {
+    pub prompt: String,
+    pub correlation_id: Option<String>,
+    pub worker: Option<String>,
+}
+
+/// Turn a raw Kafka payload into a task.
+pub fn parse_payload(payload: &str) -> ParsedTask {
     match serde_json::from_str::<TaskMessage>(payload) {
-        Ok(message) => (message.prompt, message.correlation_id),
-        Err(_) => (payload.to_string(), None),
+        Ok(message) => ParsedTask {
+            prompt: message.prompt,
+            correlation_id: message.correlation_id,
+            worker: message.worker,
+        },
+        Err(_) => ParsedTask {
+            prompt: payload.to_string(),
+            correlation_id: None,
+            worker: None,
+        },
     }
 }
 
@@ -47,7 +66,11 @@ pub fn parse_payload(payload: &str) -> (String, Option<String>) {
 ///
 /// Returns the outcome so the caller can decide whether to commit.
 pub async fn handle_payload(state: &AppState, payload: &str, key: Option<&str>) -> RunOutcome {
-    let (prompt, correlation_id) = parse_payload(payload);
+    let ParsedTask {
+        prompt,
+        correlation_id,
+        worker: target,
+    } = parse_payload(payload);
     // A message key is a perfectly good correlation id when the body has none.
     let correlation_id = correlation_id.or_else(|| key.map(str::to_string));
 
@@ -58,8 +81,9 @@ pub async fn handle_payload(state: &AppState, payload: &str, key: Option<&str>) 
         );
     }
 
-    let outcome = RunOutcome::from_result(state.agent.run(prompt).await, correlation_id);
-    state.health.record_run(outcome.ok);
+    let outcome = state
+        .execute(target.as_deref(), prompt, correlation_id)
+        .await;
 
     // Publish the result -- including failures, so a downstream consumer sees
     // every task resolve one way or the other rather than waiting forever.
@@ -196,31 +220,39 @@ mod tests {
 
     #[test]
     fn structured_payloads_are_parsed() {
-        let (prompt, correlation) =
-            parse_payload(r#"{"prompt":"sync users","correlation_id":"c-1"}"#);
-        assert_eq!(prompt, "sync users");
-        assert_eq!(correlation.as_deref(), Some("c-1"));
+        let task = parse_payload(r#"{"prompt":"sync users","correlation_id":"c-1"}"#);
+        assert_eq!(task.prompt, "sync users");
+        assert_eq!(task.correlation_id.as_deref(), Some("c-1"));
+        assert_eq!(task.worker, None, "routing is optional");
+    }
+
+    #[test]
+    fn a_payload_may_name_the_worker_it_wants() {
+        // Producers that know which specialist they need should be able to say
+        // so without a second topic per worker.
+        let task = parse_payload(r#"{"prompt":"review this","worker":"role:reviewer"}"#);
+        assert_eq!(task.worker.as_deref(), Some("role:reviewer"));
     }
 
     #[test]
     fn plain_text_payloads_are_treated_as_the_prompt() {
         // Lets the agent be dropped onto an existing plain-text topic.
-        let (prompt, correlation) = parse_payload("just do the thing");
-        assert_eq!(prompt, "just do the thing");
-        assert_eq!(correlation, None);
+        let task = parse_payload("just do the thing");
+        assert_eq!(task.prompt, "just do the thing");
+        assert_eq!(task.correlation_id, None);
     }
 
     #[test]
     fn json_without_a_prompt_field_falls_back_to_raw_text() {
         // An unrelated JSON event is still a usable task description.
-        let (prompt, _) = parse_payload(r#"{"event":"order.created","id":9}"#);
-        assert!(prompt.contains("order.created"));
+        let task = parse_payload(r#"{"event":"order.created","id":9}"#);
+        assert!(task.prompt.contains("order.created"));
     }
 
     #[tokio::test]
     async fn a_task_is_executed_and_its_result_published() {
         let publisher = Arc::new(RecordingPublisher::default());
-        let state = AppState::for_test_with_publisher(
+        let (state, _workers) = AppState::started_with_publisher(
             Arc::new(ScriptedBrain::always_text("m", "synced 12 users")),
             publisher.clone(),
         );
@@ -242,7 +274,7 @@ mod tests {
     #[tokio::test]
     async fn the_message_key_becomes_the_correlation_id_when_the_body_has_none() {
         let publisher = Arc::new(RecordingPublisher::default());
-        let state = AppState::for_test_with_publisher(
+        let (state, _workers) = AppState::started_with_publisher(
             Arc::new(ScriptedBrain::always_text("m", "ok")),
             publisher.clone(),
         );
@@ -254,7 +286,7 @@ mod tests {
     #[tokio::test]
     async fn failures_are_published_too_so_consumers_never_hang() {
         let publisher = Arc::new(RecordingPublisher::default());
-        let state = AppState::for_test_with_publisher(
+        let (state, _workers) = AppState::started_with_publisher(
             Arc::new(ScriptedBrain::always_failing("m", "provider down")),
             publisher.clone(),
         );
@@ -272,7 +304,7 @@ mod tests {
     #[tokio::test]
     async fn empty_payloads_never_reach_the_provider() {
         let brain = Arc::new(ScriptedBrain::always_text("m", "ok"));
-        let state = AppState::for_test(brain.clone());
+        let (state, _workers) = AppState::started(brain.clone());
 
         let outcome = handle_payload(&state, "   ", None).await;
 
@@ -282,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_are_counted_towards_health() {
-        let state = AppState::for_test(Arc::new(ScriptedBrain::always_text("m", "ok")));
+        let (state, _workers) = AppState::started(Arc::new(ScriptedBrain::always_text("m", "ok")));
         handle_payload(&state, "one", None).await;
         handle_payload(&state, "two", None).await;
         assert_eq!(state.health.snapshot_runs(), (2, 0));
@@ -291,7 +323,8 @@ mod tests {
     #[tokio::test]
     async fn a_missing_publisher_does_not_break_processing() {
         // Kafka-as-a-tool may be disabled while the REST trigger is running.
-        let state = AppState::for_test(Arc::new(ScriptedBrain::always_text("m", "fine")));
+        let (state, _workers) =
+            AppState::started(Arc::new(ScriptedBrain::always_text("m", "fine")));
         let outcome = handle_payload(&state, "go", None).await;
         assert!(outcome.ok);
     }

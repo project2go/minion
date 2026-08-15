@@ -9,5 +9,6 @@ pub mod file;
 pub mod http;
 pub mod kafka;
 pub mod mcp;
+pub mod policy;
 pub mod registry;
 pub mod sql;

@@ -7,12 +7,17 @@
 //! testable with no provider, no broker, and no database.
 
 pub mod config;
+pub mod control;
 pub mod error;
+pub mod id;
 pub mod llm;
 pub mod monitor;
 pub mod runtime;
+pub mod team;
 pub mod tools;
 pub mod triggers;
+pub mod worker;
 
 pub use config::Config;
 pub use error::{MinionError, Result};
+pub use id::InstanceId;

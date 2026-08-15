@@ -14,6 +14,7 @@ use rig_core::completion::ToolDefinition;
 use rig_core::tool::{IntoToolOutput, PortableTool, portable_tool_definition};
 
 use crate::error::{MinionError, Result};
+use crate::tools::policy::ToolPolicy;
 
 /// Object-safe view of a tool: describe yourself, and run on raw JSON.
 #[async_trait]
@@ -87,6 +88,11 @@ where
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn DynTool>>,
     definitions: Vec<ToolDefinition>,
+    /// Which of those tools this view may actually use. A registry is built
+    /// once per process and then *narrowed* per worker, so the policy lives
+    /// here rather than in the loop: there is no code path that reaches a tool
+    /// without passing through it.
+    policy: ToolPolicy,
 }
 
 impl ToolRegistry {
@@ -108,6 +114,13 @@ impl ToolRegistry {
     /// discovered at runtime and therefore have no Rust type).
     pub fn register_dyn(&mut self, tool: Arc<dyn DynTool>) -> &mut Self {
         let definition = tool.definition();
+        // Registering into an already-narrowed view (a worker adding its own
+        // team tools, say) must not smuggle a schema past the policy: the
+        // advertised set is always a subset of the permitted set.
+        if !self.policy.permits(&definition.name) {
+            self.tools.insert(tool.name().to_string(), tool);
+            return self;
+        }
         // Last registration wins, so replace rather than duplicate the schema.
         if let Some(existing) = self
             .definitions
@@ -122,26 +135,70 @@ impl ToolRegistry {
         self
     }
 
-    /// Schemas advertised to the model.
+    /// A view of the same tools under a narrower policy.
+    ///
+    /// The tools themselves are shared (`Arc`), so giving eight workers eight
+    /// different skill sets costs eight small maps -- not eight HTTP clients,
+    /// eight connection pools, and eight MCP child processes.
+    pub fn with_policy(&self, policy: ToolPolicy) -> Self {
+        let definitions = self
+            .definitions
+            .iter()
+            .filter(|d| policy.permits(&d.name))
+            .cloned()
+            .collect();
+        Self {
+            tools: self.tools.clone(),
+            definitions,
+            policy,
+        }
+    }
+
+    /// The policy this view enforces.
+    pub fn policy(&self) -> &ToolPolicy {
+        &self.policy
+    }
+
+    /// Schemas advertised to the model. Denied tools are absent -- the model is
+    /// never shown a capability it cannot use.
     pub fn definitions(&self) -> &[ToolDefinition] {
         &self.definitions
     }
 
-    /// Registered tool names, sorted.
+    /// Permitted tool names, sorted.
     pub fn names(&self) -> Vec<&str> {
+        self.tools
+            .keys()
+            .filter(|name| self.policy.permits(name))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Every registered name, including ones this view may not call.
+    pub fn all_names(&self) -> Vec<&str> {
         self.tools.keys().map(String::as_str).collect()
     }
 
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.names().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.len() == 0
     }
 
     /// Dispatch a call by name.
+    ///
+    /// Policy is re-checked here and not only at advertisement time: a model
+    /// can name a tool it was never shown, and "I did not offer it" is not a
+    /// guarantee.
     pub async fn invoke(&self, name: &str, arguments: serde_json::Value) -> Result<String> {
+        if !self.policy.permits(name) {
+            return Err(MinionError::ToolRejected {
+                tool: name.to_string(),
+                reason: self.policy.refusal(name),
+            });
+        }
         let tool = self
             .tools
             .get(name)
@@ -154,28 +211,56 @@ impl ToolRegistry {
 pub mod testing {
     use super::*;
 
-    /// Records its invocations and echoes its arguments back.
+    /// How a test double should behave when called.
+    #[derive(Default)]
+    pub enum Behaviour {
+        /// Echo the arguments back.
+        #[default]
+        Echo,
+        /// Fail with a fixed message.
+        Fail(String),
+        /// Return a payload of the given size, for exercising output caps.
+        Big(usize),
+        /// Take a while, for exercising deadlines.
+        Slow(std::time::Duration),
+        /// Never return -- the wedge every timeout exists to contain.
+        Hang,
+    }
+
+    /// Records its invocations and behaves as configured.
     pub struct EchoTool {
         pub name: String,
         pub calls: std::sync::Mutex<Vec<serde_json::Value>>,
-        pub fail_with: Option<String>,
+        pub behaviour: Behaviour,
     }
 
     impl EchoTool {
-        pub fn new(name: &str) -> Self {
+        fn with(name: &str, behaviour: Behaviour) -> Self {
             Self {
                 name: name.to_string(),
                 calls: std::sync::Mutex::new(Vec::new()),
-                fail_with: None,
+                behaviour,
             }
         }
 
+        pub fn new(name: &str) -> Self {
+            Self::with(name, Behaviour::Echo)
+        }
+
         pub fn failing(name: &str, message: &str) -> Self {
-            Self {
-                name: name.to_string(),
-                calls: std::sync::Mutex::new(Vec::new()),
-                fail_with: Some(message.to_string()),
-            }
+            Self::with(name, Behaviour::Fail(message.to_string()))
+        }
+
+        pub fn big(name: &str, bytes: usize) -> Self {
+            Self::with(name, Behaviour::Big(bytes))
+        }
+
+        pub fn slow(name: &str, delay: std::time::Duration) -> Self {
+            Self::with(name, Behaviour::Slow(delay))
+        }
+
+        pub fn hanging(name: &str) -> Self {
+            Self::with(name, Behaviour::Hang)
         }
 
         pub fn call_count(&self) -> usize {
@@ -199,12 +284,18 @@ pub mod testing {
 
         async fn invoke(&self, arguments: serde_json::Value) -> Result<String> {
             self.calls.lock().unwrap().push(arguments.clone());
-            match &self.fail_with {
-                Some(message) => Err(MinionError::ToolFailed {
+            match &self.behaviour {
+                Behaviour::Echo => Ok(format!("echo:{arguments}")),
+                Behaviour::Fail(message) => Err(MinionError::ToolFailed {
                     tool: self.name.clone(),
                     source_message: message.clone(),
                 }),
-                None => Ok(format!("echo:{arguments}")),
+                Behaviour::Big(bytes) => Ok("x".repeat(*bytes)),
+                Behaviour::Slow(delay) => {
+                    tokio::time::sleep(*delay).await;
+                    Ok(format!("echo:{arguments}"))
+                }
+                Behaviour::Hang => std::future::pending().await,
             }
         }
     }
@@ -214,6 +305,7 @@ pub mod testing {
 mod tests {
     use super::testing::EchoTool;
     use super::*;
+    use crate::tools::policy::ToolPolicy;
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -306,6 +398,103 @@ mod tests {
             registry.definitions().len(),
             1,
             "a duplicate schema would be sent to the model twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_tool_is_neither_advertised_nor_callable() {
+        let mut registry = ToolRegistry::new();
+        registry.register_dyn(Arc::new(EchoTool::new("file_access")));
+        registry.register_dyn(Arc::new(EchoTool::new("sql_query")));
+
+        let scoped = registry.with_policy(ToolPolicy::new::<&str>(&[], &["sql_query"]));
+
+        assert_eq!(scoped.names(), vec!["file_access"]);
+        assert_eq!(
+            scoped.definitions().len(),
+            1,
+            "the model must not be shown a capability it cannot use"
+        );
+
+        let err = scoped
+            .invoke("sql_query", serde_json::json!({}))
+            .await
+            .expect_err("a hallucinated call to a denied tool must be refused");
+        assert!(matches!(err, MinionError::ToolRejected { .. }));
+        assert!(err.to_string().contains("blocked by policy"));
+    }
+
+    #[tokio::test]
+    async fn narrowing_shares_the_underlying_tools() {
+        // Eight workers with eight skill sets must not mean eight HTTP clients.
+        let tool = Arc::new(EchoTool::new("probe"));
+        let mut registry = ToolRegistry::new();
+        registry.register_dyn(tool.clone());
+
+        let a = registry.with_policy(ToolPolicy::allow_all());
+        let b = registry.with_policy(ToolPolicy::allow_all());
+
+        a.invoke("probe", serde_json::json!({"n": 1}))
+            .await
+            .unwrap();
+        b.invoke("probe", serde_json::json!({"n": 2}))
+            .await
+            .unwrap();
+
+        assert_eq!(tool.call_count(), 2, "both views drove the same instance");
+    }
+
+    #[tokio::test]
+    async fn an_allowlisted_view_hides_the_rest() {
+        let mut registry = ToolRegistry::new();
+        registry.register_dyn(Arc::new(EchoTool::new("alpha")));
+        registry.register_dyn(Arc::new(EchoTool::new("beta")));
+
+        let scoped = registry.with_policy(ToolPolicy::new(&["alpha"], &[]));
+
+        assert_eq!(scoped.names(), vec!["alpha"]);
+        assert_eq!(
+            scoped.all_names(),
+            vec!["alpha", "beta"],
+            "still registered"
+        );
+        assert!(scoped.invoke("beta", serde_json::json!({})).await.is_err());
+        assert!(scoped.invoke("alpha", serde_json::json!({})).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_unrestricted_registry_behaves_as_before() {
+        let mut registry = ToolRegistry::new();
+        registry.register_dyn(Arc::new(EchoTool::new("alpha")));
+        assert!(registry.policy().is_unrestricted());
+        assert!(
+            registry
+                .invoke("alpha", serde_json::json!({}))
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            registry.invoke("ghost", serde_json::json!({})).await,
+            Err(MinionError::UnknownTool(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn registering_into_a_narrowed_view_still_respects_the_policy() {
+        // Workers add their own tools to a narrowed view at build time; a
+        // denied name must not reappear in the advertised schemas.
+        let registry = ToolRegistry::new();
+        let mut scoped = registry.with_policy(ToolPolicy::new::<&str>(&[], &["team_delegate"]));
+        scoped.register_dyn(Arc::new(EchoTool::new("team_delegate")));
+        scoped.register_dyn(Arc::new(EchoTool::new("team_send")));
+
+        assert_eq!(scoped.names(), vec!["team_send"]);
+        assert_eq!(scoped.definitions().len(), 1);
+        assert!(
+            scoped
+                .invoke("team_delegate", serde_json::json!({}))
+                .await
+                .is_err()
         );
     }
 

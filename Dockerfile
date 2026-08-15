@@ -69,6 +69,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# The debug console is `include_str!`d into the binary, so it is a build input,
+# not a runtime mount: the final stage has no filesystem to serve it from.
+COPY assets ./assets
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --target ${TARGET} --bin minion \

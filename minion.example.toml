@@ -1,0 +1,217 @@
+# ---------------------------------------------------------------------------
+# Minion: a worked example of a multi-agent deployment.
+#
+# Copy to `minion.toml` (or point `MINION_CONFIG` at it) and edit. Every value
+# here has a default, so a file this size is a choice, not a requirement --
+# a single-agent deployment needs nothing but an API key.
+#
+# Layering, later wins: defaults -> this file -> MINION_* env vars.
+# ---------------------------------------------------------------------------
+
+service_name = "minion"
+
+# Leave unset to generate one per process. Pin it only to match an external
+# inventory -- ids must stay unique across the fleet.
+# instance_id = "prod-agent-7"
+
+# ---------------------------------------------------------------------------
+# Models
+#
+# Each entry is a named endpoint with its own URL, credential, and model id.
+# Workers address them by `role`, so swapping which model summarizes is a
+# one-line change here rather than an edit to every worker.
+#
+# With no [[models]] at all, the [llm] block below is presented as a two-model
+# catalogue (primary + fast), which is why existing deployments keep working.
+# ---------------------------------------------------------------------------
+
+[[models]]
+name = "planner"
+model = "gpt-5.2"
+roles = ["default", "planning"]
+description = "Deep reasoning, task decomposition, and delegation."
+fallback = "local"          # used when this endpoint errors after its retries
+
+[[models]]
+name = "coder"
+model = "gpt-5.2"
+roles = ["coding"]
+description = "Reading and writing code and structured config."
+temperature = 0.0
+
+[[models]]
+name = "local"
+model = "Qwen/Qwen3-32B"
+base_url = "http://vllm:8000/v1"
+api_key = "not-checked-by-vllm"
+roles = ["summary", "fast"]
+description = "On-prem summarizer. Cheap, no data egress."
+
+# ---------------------------------------------------------------------------
+# Workers
+#
+# The unit of isolation. Each has its own identity, filesystem scope, skill
+# set, model routing, and system prompt -- which is what makes several of them
+# in one container a team rather than N copies of one agent.
+# ---------------------------------------------------------------------------
+
+[[workers]]
+name = "lead"
+role = "leader"
+description = "Breaks work down, delegates it, and assembles the answer."
+model_role = "planning"
+system_prompt = """
+You coordinate a team. Break the task into pieces, delegate the pieces that
+match a teammate's skills, and do the rest yourself. Never wait idly for a
+delegated result -- keep working and collect it from your inbox later.
+"""
+
+[[workers]]
+name = "researcher"
+role = "researcher"
+replicas = 2                 # two copies, addressed together as `role:researcher`
+description = "Gathers and summarizes source material."
+skills = ["search", "summarize"]
+model_role = "summary"
+file_root = "./workspace/research"
+deny_tools = ["kafka_publish"]
+accepts_external = false     # serves teammates only; stays off external routing
+max_turns = 8
+
+[[workers]]
+name = "publisher"
+role = "publisher"
+description = "Writes the final artefact and publishes it."
+model = "coder"              # an explicit model wins over a role
+file_root = "./workspace/publish"
+# system_prompt_file = "/etc/minion/publisher.md"
+
+# ---------------------------------------------------------------------------
+# Team
+# ---------------------------------------------------------------------------
+
+[team]
+enabled = true
+name = "ops"
+inbox_capacity = 64          # bounded; the oldest message is dropped when full
+max_message_bytes = 4096
+# Restrict who may conscript teammates. Empty means everyone may.
+delegate_roles = ["leader"]
+
+# ---------------------------------------------------------------------------
+# Runtime sizing and memory bounds
+#
+# These are the ceilings that keep a long-lived process flat. Each exists
+# because something grows without it: history per turn, tool output per call,
+# transcript per run, queue per request.
+# ---------------------------------------------------------------------------
+
+[runtime]
+worker_threads = 0           # 0 = one per core, capped at 4
+max_blocking_threads = 4
+max_concurrent_runs = 4      # across every worker: this bounds peak memory
+queue_capacity = 64          # per worker; a full queue is refused, not buffered
+max_history_messages = 40    # older turns are compacted away mid-run
+max_tool_result_bytes = 8192 # one tool cannot put 200 MB into the context
+max_transcript_calls = 100
+
+# ---------------------------------------------------------------------------
+# Resilience
+#
+# Every one of these prevents a *stuck* agent rather than a failed one. A
+# failure is reported and recovered from; a stall is invisible and permanent.
+# ---------------------------------------------------------------------------
+
+[resilience]
+llm_timeout_secs = 120       # no completion waits forever
+llm_max_retries = 2          # only for failures that could plausibly succeed
+llm_backoff_ms = 500
+llm_backoff_max_ms = 8000
+tool_timeout_secs = 60       # a hanging tool is reported to the model, not fatal
+run_timeout_secs = 900       # 0 disables the run deadline
+breaker_threshold = 5        # consecutive failures before an endpoint is cut off
+breaker_cooldown_secs = 30
+stall_timeout_secs = 600     # a run making no progress is abandoned outright
+
+# ---------------------------------------------------------------------------
+# LLM defaults
+#
+# Inherited by any [[models]] entry that omits the field, and used as the whole
+# catalogue when no [[models]] are declared.
+# ---------------------------------------------------------------------------
+
+[llm]
+provider = "openai"          # also deepseek/vllm/ollama/groq; `openai_responses` for the Responses API
+# api_key = "sk-..."         # better: MINION_LLM__API_KEY or OPENAI_API_KEY
+base_url = "https://api.openai.com/v1"
+primary_model = "gpt-5.2"
+fast_model = "gpt-5.2-mini"
+max_turns = 50              # hard ceiling on ReAct iterations per run
+temperature = 0.1
+system_prompt = """
+You are Minion, a headless autonomous operations agent. Use the provided tools
+to accomplish the task. Prefer acting over asking. When the task is complete,
+reply with a concise plain-text summary of what you did and what the result was.
+"""
+
+# ---------------------------------------------------------------------------
+# Tools
+#
+# Guards are enforced in Rust before a tool touches the outside world. `denied`
+# is absolute: a worker cannot grant itself something denied here.
+# ---------------------------------------------------------------------------
+
+[tools]
+file_root = "./workspace"
+file_write_enabled = false
+max_file_bytes = 1048576
+http_timeout_secs = 30
+sql_max_rows = 500
+# database_url = "postgres://readonly@db/app"
+# http_allowed_hosts = [".acme.com", "api.internal"]
+
+# Process-wide blacklist. A trailing `*` matches a namespace, which is how MCP
+# tools -- discovered at runtime as `server__tool` -- can be denied in advance.
+denied = ["sql_query", "dangerous__*"]
+
+# Non-empty means "only these". Note it applies to team tools too, so a worker
+# with an allowlist must list `team_*` if it is expected to talk to teammates.
+# allowed = []
+
+# [[tools.mcp_servers]]
+# transport = "stdio"
+# name = "files"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/data"]
+
+# ---------------------------------------------------------------------------
+# Triggers (all opt-in) and observability
+# ---------------------------------------------------------------------------
+
+[server]
+enabled = true
+api_bind = "0.0.0.0:8080"
+health_bind = "0.0.0.0:9090"
+
+[kafka]
+enabled = false
+brokers = "localhost:9092"
+input_topic = "agent.input"
+output_topic = "agent.output"
+monitor_topic = "agent.monitor"
+group_id = "minion-agent"
+publish_heartbeat = false
+
+[cron]
+enabled = false
+schedule = "*/15 * * * *"    # 5-field crontab syntax is upgraded automatically
+prompt = "Run the scheduled maintenance sweep and report anything anomalous."
+# worker = "role:researcher" # which worker runs it; omit for the least busy
+
+[observability]
+log_filter = "info,minion=debug"
+json_logs = true
+heartbeat_secs = 60
+shutdown_grace_secs = 30
+console_enabled = true       # live debug console at http://<api_bind>/console
+trace_buffer = 500           # run-trace events retained for a console that joins late

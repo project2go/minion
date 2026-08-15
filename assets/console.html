@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>minion :: console</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #11151f;
+    --line: #1e2532;
+    --fg: #c8d3e0;
+    --dim: #5c6a7e;
+    --accent: #5ccfe6;
+    --ok: #7ad07a;
+    --warn: #f2c94c;
+    --err: #ff6b6b;
+    --tool: #c792ea;
+    --llm: #82aaff;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.5 var(--mono);
+    display: flex;
+    flex-direction: column;
+  }
+
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { color: var(--accent); font-weight: 700; letter-spacing: .5px; }
+  .meta { color: var(--dim); }
+  .spacer { flex: 1 1 auto; }
+
+  .status { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .dot.live { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  .dot.retrying { background: var(--warn); }
+  .dot.off { background: var(--err); }
+
+  button, select, input {
+    background: #0e131c;
+    color: var(--fg);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 4px 8px;
+    font: inherit;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  input[type="text"] { min-width: 160px; }
+
+  .filters { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .filters label {
+    display: inline-flex; align-items: center; gap: 4px;
+    border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px;
+    color: var(--dim); cursor: pointer; user-select: none;
+  }
+  .filters label.on { color: var(--fg); border-color: #2c3648; }
+  .filters input { accent-color: var(--accent); }
+
+  form.run {
+    display: flex; gap: 8px; padding: 8px 12px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  form.run input[type="text"] { flex: 1 1 auto; }
+
+  #log {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 8px 12px 40px;
+    scrollbar-color: #2c3648 var(--bg);
+  }
+  .row { white-space: pre-wrap; word-break: break-word; padding: 1px 0; }
+  .row.hidden { display: none; }
+  .row .time { color: var(--dim); }
+  .row .worker { color: var(--accent); }
+  .row .turn { color: var(--dim); }
+  .row .kind { font-weight: 700; }
+  .row.run_start .kind, .row.run_end .kind { color: var(--accent); }
+  .row.turn .kind { color: var(--dim); }
+  .row.llm_request .kind { color: var(--llm); }
+  .row.llm_response .kind { color: var(--llm); }
+  .row.tool_call .kind { color: var(--tool); }
+  .row.tool_result .kind { color: var(--tool); }
+  .row.note .kind { color: var(--warn); }
+  .row.failed .kind, .row.failed .summary { color: var(--err); }
+  .row .caret { color: var(--dim); cursor: pointer; }
+  .row.has-detail .summary { cursor: pointer; }
+  .row.has-detail:hover .summary { text-decoration: underline dotted; }
+  .row pre {
+    margin: 4px 0 8px 2ch;
+    padding: 6px 10px;
+    background: #080b11;
+    border-left: 2px solid var(--line);
+    border-radius: 0 4px 4px 0;
+    color: #9fb0c6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 22em;
+    overflow: auto;
+  }
+  .row pre[hidden] { display: none; }
+
+  .empty { color: var(--dim); padding: 24px 0; }
+  .toast {
+    position: fixed; right: 14px; bottom: 14px;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 4px; padding: 6px 10px; color: var(--dim);
+  }
+  .toast[hidden] { display: none; }
+</style>
+</head>
+<body>
+
+<header>
+  <span class="brand">minion</span>
+  <span class="meta" id="instance">connecting…</span>
+  <span class="status"><span class="dot" id="dot"></span><span id="conn">offline</span></span>
+  <span class="meta" id="counter">0 events</span>
+  <span class="spacer"></span>
+  <div class="filters" id="filters"></div>
+  <input type="text" id="search" placeholder="filter text…" autocomplete="off">
+  <select id="worker-filter"><option value="">all workers</option></select>
+  <button id="follow" aria-pressed="true" title="Scroll to follow new output">follow</button>
+  <button id="pause" aria-pressed="false" title="Stop consuming the stream">pause</button>
+  <button id="expand" title="Expand or collapse every payload">expand</button>
+  <button id="clear" title="Clear the view (the server keeps its buffer)">clear</button>
+</header>
+
+<form class="run" id="run-form">
+  <select id="run-worker"><option value="">auto-route</option></select>
+  <input type="text" id="run-prompt" placeholder="give the agent a task and watch it work…" autocomplete="off">
+  <button type="submit">run</button>
+</form>
+
+<div id="log"><div class="empty">waiting for agent activity…</div></div>
+<div class="toast" id="toast" hidden></div>
+
+<script>
+(() => {
+  "use strict";
+
+  // Every kind the server can emit, with the label shown in the log gutter.
+  const KINDS = {
+    run_start:    "RUN",
+    turn:         "TURN",
+    llm_request:  "->LLM",
+    llm_response: "LLM->",
+    tool_call:    "TOOL",
+    tool_result:  "RESULT",
+    run_end:      "DONE",
+    note:         "NOTE",
+  };
+
+  // A rolling terminal must not grow without bound: the tab would be the first
+  // thing to die during the long run you opened it to watch.
+  const MAX_ROWS = 2000;
+
+  const log = document.getElementById("log");
+  const dot = document.getElementById("dot");
+  const conn = document.getElementById("conn");
+  const counter = document.getElementById("counter");
+  const search = document.getElementById("search");
+  const workerFilter = document.getElementById("worker-filter");
+  const runWorker = document.getElementById("run-worker");
+  const toast = document.getElementById("toast");
+
+  const state = {
+    source: null,
+    since: 0,            // next sequence number we still need
+    events: 0,
+    paused: false,
+    follow: true,
+    expanded: false,
+    kinds: new Set(Object.keys(KINDS)),
+    query: "",
+    worker: "",
+    workers: new Set(),
+    retry: 1000,
+  };
+
+  // --- filter chips --------------------------------------------------------
+  const filters = document.getElementById("filters");
+  for (const [kind, label] of Object.entries(KINDS)) {
+    const el = document.createElement("label");
+    el.className = "on";
+    el.innerHTML = `<input type="checkbox" checked data-kind="${kind}"><span>${label}</span>`;
+    el.querySelector("input").addEventListener("change", (event) => {
+      const on = event.target.checked;
+      el.classList.toggle("on", on);
+      on ? state.kinds.add(kind) : state.kinds.delete(kind);
+      applyFilters();
+    });
+    filters.appendChild(el);
+  }
+
+  // --- rendering -----------------------------------------------------------
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+
+  function stamp(ms) {
+    const d = ms ? new Date(ms) : new Date();
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+  }
+
+  function visible(row) {
+    if (!state.kinds.has(row.dataset.kind)) return false;
+    if (state.worker && row.dataset.worker !== state.worker) return false;
+    if (state.query && !row.dataset.text.includes(state.query)) return false;
+    return true;
+  }
+
+  function applyFilters() {
+    for (const row of log.children) {
+      if (row.classList.contains("empty")) continue;
+      row.classList.toggle("hidden", !visible(row));
+    }
+    scrollIfFollowing();
+  }
+
+  function scrollIfFollowing() {
+    if (state.follow) log.scrollTop = log.scrollHeight;
+  }
+
+  function append(event) {
+    const placeholder = log.querySelector(".empty");
+    if (placeholder) placeholder.remove();
+
+    const kind = KINDS[event.kind] ? event.kind : "note";
+    const row = document.createElement("div");
+    row.className = `row ${kind}`;
+    if (event.ok === false) row.classList.add("failed");
+    row.dataset.kind = kind;
+    row.dataset.worker = event.worker || "";
+    row.dataset.text = `${event.worker || ""} ${event.summary || ""} ${event.tool || ""} ${event.detail || ""}`.toLowerCase();
+
+    const head = document.createElement("div");
+    const turn = event.turn ? `t${event.turn} ` : "";
+    head.innerHTML =
+      `<span class="time">${stamp(event.at_ms)}</span> ` +
+      `<span class="worker">${escapeHtml(event.worker || "-")}</span> ` +
+      `<span class="turn">${turn}</span>` +
+      `<span class="kind">${KINDS[kind]}</span> ` +
+      `<span class="summary">${escapeHtml(event.summary || "")}</span>`;
+    row.appendChild(head);
+
+    if (event.detail) {
+      row.classList.add("has-detail");
+      const caret = document.createElement("span");
+      caret.className = "caret";
+      caret.textContent = " ▸";
+      head.appendChild(caret);
+
+      const body = document.createElement("pre");
+      body.textContent = event.detail;
+      body.hidden = !state.expanded;
+      caret.textContent = body.hidden ? " ▸" : " ▾";
+      row.appendChild(body);
+
+      const toggle = () => {
+        body.hidden = !body.hidden;
+        caret.textContent = body.hidden ? " ▸" : " ▾";
+      };
+      head.querySelector(".summary").addEventListener("click", toggle);
+      caret.addEventListener("click", toggle);
+    }
+
+    row.classList.toggle("hidden", !visible(row));
+    log.appendChild(row);
+
+    while (log.children.length > MAX_ROWS) log.removeChild(log.firstChild);
+
+    if (event.worker && !state.workers.has(event.worker)) {
+      state.workers.add(event.worker);
+      const option = document.createElement("option");
+      option.value = option.textContent = event.worker;
+      workerFilter.appendChild(option);
+    }
+
+    state.events += 1;
+    counter.textContent = `${state.events} event${state.events === 1 ? "" : "s"}`;
+    scrollIfFollowing();
+  }
+
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  }
+
+  function note(message) {
+    append({ kind: "note", worker: "console", summary: message, at_ms: Date.now() });
+  }
+
+  function flash(message) {
+    toast.textContent = message;
+    toast.hidden = false;
+    clearTimeout(flash.timer);
+    flash.timer = setTimeout(() => { toast.hidden = true; }, 3000);
+  }
+
+  // --- the stream ----------------------------------------------------------
+  function setStatus(kind, text) {
+    dot.className = `dot ${kind}`;
+    conn.textContent = text;
+  }
+
+  function connect() {
+    if (state.paused) return;
+    close();
+
+    const source = new EventSource(`console/events?since=${state.since}`);
+    state.source = source;
+    setStatus("retrying", "connecting…");
+
+    source.onopen = () => {
+      setStatus("live", "live");
+      state.retry = 1000;
+    };
+
+    source.onmessage = (message) => {
+      let event;
+      try {
+        event = JSON.parse(message.data);
+      } catch {
+        return;
+      }
+      // Sequence numbers are monotone, so this is all the de-duplication a
+      // reconnect needs -- the server also filters, this is belt and braces.
+      if (typeof event.seq === "number") {
+        if (event.seq < state.since) return;
+        state.since = event.seq + 1;
+      }
+      append(event);
+    };
+
+    // EventSource retries on its own, but always against the original URL --
+    // which would replay from the old `since` on every reconnect. Reconnect by
+    // hand so the cursor advances with what we have actually printed.
+    source.onerror = () => {
+      close();
+      setStatus("retrying", `reconnecting in ${Math.round(state.retry / 1000)}s`);
+      setTimeout(connect, state.retry);
+      state.retry = Math.min(state.retry * 2, 15000);
+    };
+  }
+
+  function close() {
+    if (state.source) {
+      state.source.close();
+      state.source = null;
+    }
+  }
+
+  // --- controls ------------------------------------------------------------
+  const follow = document.getElementById("follow");
+  follow.addEventListener("click", () => {
+    state.follow = !state.follow;
+    follow.setAttribute("aria-pressed", String(state.follow));
+    scrollIfFollowing();
+  });
+
+  // Scrolling up is the universal "stop following" gesture; scrolling back to
+  // the bottom resumes, so watching a run never means fighting the viewport.
+  log.addEventListener("scroll", () => {
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+    if (atBottom !== state.follow) {
+      state.follow = atBottom;
+      follow.setAttribute("aria-pressed", String(atBottom));
+    }
+  });
+
+  const pause = document.getElementById("pause");
+  pause.addEventListener("click", () => {
+    state.paused = !state.paused;
+    pause.setAttribute("aria-pressed", String(state.paused));
+    pause.textContent = state.paused ? "resume" : "pause";
+    if (state.paused) {
+      close();
+      setStatus("off", "paused");
+      // The server keeps its ring buffer, so resuming backfills what was
+      // missed instead of leaving a hole in the log.
+    } else {
+      connect();
+    }
+  });
+
+  document.getElementById("expand").addEventListener("click", () => {
+    state.expanded = !state.expanded;
+    for (const body of log.querySelectorAll("pre")) {
+      body.hidden = !state.expanded;
+      const caret = body.parentElement.querySelector(".caret");
+      if (caret) caret.textContent = state.expanded ? " ▾" : " ▸";
+    }
+    scrollIfFollowing();
+  });
+
+  document.getElementById("clear").addEventListener("click", () => {
+    log.textContent = "";
+    state.events = 0;
+    counter.textContent = "0 events";
+  });
+
+  search.addEventListener("input", () => {
+    state.query = search.value.trim().toLowerCase();
+    applyFilters();
+  });
+
+  workerFilter.addEventListener("change", () => {
+    state.worker = workerFilter.value;
+    applyFilters();
+  });
+
+  // --- kicking off a run ---------------------------------------------------
+  document.getElementById("run-form").addEventListener("submit", async (submit) => {
+    submit.preventDefault();
+    const input = document.getElementById("run-prompt");
+    const prompt = input.value.trim();
+    if (!prompt) return;
+
+    try {
+      // Background: the answer arrives through the trace stream, so the console
+      // never sits on a blocked request for the length of an agent run.
+      const response = await fetch("execute", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          prompt,
+          background: true,
+          worker: document.getElementById("run-worker").value || undefined,
+          correlation_id: `console-${Date.now()}`,
+        }),
+      });
+      if (response.ok) {
+        input.value = "";
+        flash("task accepted");
+      } else {
+        const body = await response.json().catch(() => ({}));
+        note(`task refused: ${body.error || response.status}`);
+      }
+    } catch (error) {
+      note(`could not submit task: ${error}`);
+    }
+  });
+
+  // --- who are we talking to? ---------------------------------------------
+  async function describe() {
+    try {
+      const response = await fetch("workers");
+      if (!response.ok) return;
+      const body = await response.json();
+      document.getElementById("instance").textContent = body.instance || "";
+      for (const worker of body.workers || []) {
+        const option = document.createElement("option");
+        option.value = option.textContent = worker.name;
+        runWorker.appendChild(option);
+        if (!state.workers.has(worker.name)) {
+          state.workers.add(worker.name);
+          workerFilter.appendChild(option.cloneNode(true));
+        }
+      }
+    } catch {
+      /* the stream is the point; the header is decoration */
+    }
+  }
+
+  describe();
+  connect();
+})();
+</script>
+</body>
+</html>

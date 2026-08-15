@@ -36,8 +36,11 @@ pub async fn run_once(state: &AppState) -> RunOutcome {
     let prompt = state.config.cron.prompt.clone();
     info!(prompt = %prompt, "cron tick");
 
-    let outcome = RunOutcome::from_result(state.agent.run(prompt).await, None);
-    state.health.record_run(outcome.ok);
+    // Scheduled work goes through the same routing as everything else, so a
+    // cron tick lands on the least busy worker rather than always the first.
+    let outcome = state
+        .execute(state.config.cron.worker.as_deref(), prompt, None)
+        .await;
 
     if outcome.ok {
         info!(turns = outcome.turns, "scheduled run complete");
@@ -167,7 +170,7 @@ mod tests {
     #[tokio::test]
     async fn a_tick_runs_the_configured_prompt() {
         let brain = Arc::new(ScriptedBrain::always_text("m", "sweep complete"));
-        let state = AppState::for_test(brain.clone());
+        let (state, _workers) = AppState::started(brain.clone());
 
         let outcome = run_once(&state).await;
 
@@ -182,7 +185,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_failing_tick_is_recorded_but_does_not_panic() {
-        let state = AppState::for_test(Arc::new(ScriptedBrain::always_failing("m", "boom")));
+        let (state, _workers) =
+            AppState::started(Arc::new(ScriptedBrain::always_failing("m", "boom")));
         let outcome = run_once(&state).await;
         assert!(!outcome.ok);
         assert_eq!(state.health.snapshot_runs(), (0, 1));
@@ -191,7 +195,7 @@ mod tests {
     #[tokio::test]
     async fn scheduled_results_are_published_when_a_producer_exists() {
         let publisher = Arc::new(RecordingPublisher::default());
-        let state = AppState::for_test_with_publisher(
+        let (state, _workers) = AppState::started_with_publisher(
             Arc::new(ScriptedBrain::always_text("m", "done")),
             publisher.clone(),
         );

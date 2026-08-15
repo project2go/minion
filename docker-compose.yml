@@ -51,6 +51,12 @@ services:
       MINION_LLM__BASE_URL: ${MINION_LLM__BASE_URL:-https://api.openai.com/v1}
       MINION_LLM__PRIMARY_MODEL: ${MINION_LLM__PRIMARY_MODEL:-gpt-5.2}
       MINION_LLM__FAST_MODEL: ${MINION_LLM__FAST_MODEL:-gpt-5.2-mini}
+      # Uncomment together with the volume below to run a configured team.
+      # MINION_CONFIG: /etc/minion/minion.toml
+      MINION_TEAM__ENABLED: ${MINION_TEAM__ENABLED:-false}
+      # Sized for a container, not for the host's core count.
+      MINION_RUNTIME__WORKER_THREADS: ${MINION_RUNTIME__WORKER_THREADS:-2}
+      MINION_RUNTIME__MAX_CONCURRENT_RUNS: ${MINION_RUNTIME__MAX_CONCURRENT_RUNS:-4}
       MINION_KAFKA__ENABLED: "true"
       MINION_KAFKA__BROKERS: kafka:9092
       MINION_KAFKA__PUBLISH_HEARTBEAT: "true"
@@ -59,8 +65,18 @@ services:
       MINION_TOOLS__DATABASE_URL: postgres://minion:minion@postgres/minion
       MINION_OBSERVABILITY__JSON_LOGS: "true"
     command: ["serve", "--api", "--kafka"]
+    # volumes:
+    #   - ./minion.toml:/etc/minion/minion.toml:ro
+    # The image has no shell and no allocator tuning; memory is bounded by the
+    # runtime limits above rather than by the container limit alone.
+    deploy:
+      resources:
+        limits:
+          memory: 512M
     ports:
-      - "8080:8080"
+      # 8000: trigger API + the live debug console at http://localhost:8000/console
+      # (host 8080 is occupied by packngo-tileserver, so the API is published on 8000)
+      - "8000:8080"
       - "9090:9090"
     healthcheck:
       # No shell in the image, so the binary checks itself.

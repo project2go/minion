@@ -1,0 +1,2 @@
+hello from minion e2e test
+the answer is 42

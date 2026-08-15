@@ -29,9 +29,15 @@ use crate::error::{MinionError, Result};
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     /// OpenAI chat-completions wire format (also DeepSeek, vLLM, Ollama, ...).
+    ///
+    /// Aliased because `open_ai` is what `snake_case` produces but `openai` is
+    /// what an operator writes; silently rejecting the natural spelling would
+    /// fail a deploy over a underscore.
     #[default]
+    #[serde(alias = "openai", alias = "chat_completions")]
     OpenAi,
     /// OpenAI *Responses* API (stateful, reasoning-item aware).
+    #[serde(alias = "openai_responses", alias = "responses")]
     OpenAiResponses,
 }
 
@@ -141,6 +147,10 @@ pub struct CronConfig {
     /// Prompt executed on each tick.
     #[serde(default = "defaults::cron_prompt")]
     pub prompt: String,
+    /// Which worker runs the scheduled task: a name, `role:<role>`, or nothing
+    /// for whichever worker is least busy.
+    #[serde(default)]
+    pub worker: Option<String>,
 }
 
 /// Guard rails for the built-in tools.
@@ -173,6 +183,18 @@ pub struct ToolsConfig {
     /// External MCP servers to connect to at startup.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+
+    /// Tools no worker may ever call, whatever else is configured.
+    ///
+    /// A blacklist is enforced in the registry rather than the prompt, and it
+    /// is applied *after* every allowlist, so denying a tool here cannot be
+    /// undone by a worker granting it to itself.
+    #[serde(default)]
+    pub denied: Vec<String>,
+
+    /// If non-empty, the only tools available process-wide.
+    #[serde(default)]
+    pub allowed: Vec<String>,
 }
 
 /// How to reach one MCP server.
@@ -220,6 +242,455 @@ pub struct ObservabilityConfig {
     /// Seconds to let in-flight work finish after SIGTERM before forcing exit.
     #[serde(default = "defaults::shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
+    /// Serve the live debug console (`GET /console`) from the trigger API, and
+    /// publish per-run trace events to it.
+    ///
+    /// On by default because an agent whose reasoning cannot be watched is an
+    /// agent that cannot be debugged; turn it off where the API port is exposed
+    /// to anything untrusted, since the stream carries prompts and tool output
+    /// verbatim.
+    #[serde(default = "defaults::bool_true")]
+    pub console_enabled: bool,
+    /// Trace events retained for replay, so a console that connects mid-run
+    /// still sees how the run got here. Values below 1 are clamped up.
+    #[serde(default = "defaults::trace_buffer")]
+    pub trace_buffer: usize,
+}
+
+/// What a model is *good at*, used to route work to the right endpoint.
+///
+/// Deliberately an open set rather than a closed enum: deployments invent roles
+/// ("triage", "sql", "vision") faster than this crate could enumerate them, and
+/// an unknown role in configuration should be a routing decision, not a parse
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ModelRole(String);
+
+// Deserialization normalizes, so `"Coding"` in a hand-written TOML file and
+// `"coding"` in an env var address the same model rather than two.
+impl<'de> Deserialize<'de> for ModelRole {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(Self::new(String::deserialize(deserializer)?))
+    }
+}
+
+impl ModelRole {
+    /// Fallback role, used whenever a worker names no role of its own.
+    pub const DEFAULT: &'static str = "default";
+    /// Cheap/fast model, also used as the automatic fallback.
+    pub const FAST: &'static str = "fast";
+    /// Multi-step decomposition and tool orchestration.
+    pub const PLANNING: &'static str = "planning";
+    /// Code reading and writing.
+    pub const CODING: &'static str = "coding";
+    /// Condensing long transcripts and documents.
+    pub const SUMMARY: &'static str = "summary";
+
+    /// Normalize case and surrounding space so `"Coding"` and `"coding "`
+    /// address the same model.
+    pub fn new(raw: impl AsRef<str>) -> Self {
+        Self(raw.as_ref().trim().to_ascii_lowercase())
+    }
+
+    pub fn default_role() -> Self {
+        Self::new(Self::DEFAULT)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ModelRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for ModelRole {
+    fn from(raw: &str) -> Self {
+        Self::new(raw)
+    }
+}
+
+/// One named model endpoint.
+///
+/// Each entry carries its own transport (`base_url`), its own credential, and
+/// its own model id, so a deployment can mix a local vLLM for summarization
+/// with a hosted frontier model for planning. Anything left unset falls back to
+/// the top-level `[llm]` block, which keeps single-model deployments a
+/// three-line configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelConfig {
+    /// Logical name, referenced by workers and used in logs.
+    pub name: String,
+
+    /// Model id sent to the provider (`gpt-5.2`, `deepseek-chat`, ...).
+    pub model: String,
+
+    /// Wire protocol. Inherited from `[llm]` when omitted.
+    #[serde(default)]
+    pub provider: Option<Provider>,
+
+    /// Endpoint. Inherited from `llm.base_url` when omitted.
+    #[serde(default)]
+    pub base_url: Option<String>,
+
+    /// Credential. Inherited from `llm.api_key` when omitted, so a fleet
+    /// sharing one gateway key configures it once.
+    #[serde(default)]
+    pub api_key: Option<String>,
+
+    /// What this model is good at. A model may serve several roles.
+    #[serde(default)]
+    pub roles: Vec<ModelRole>,
+
+    /// Free text shown in `minion check` and in the team roster. Written for a
+    /// human choosing a model, and for an operator auditing routing.
+    #[serde(default)]
+    pub description: String,
+
+    #[serde(default)]
+    pub temperature: Option<f64>,
+
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+
+    /// Name of another configured model to fall back to when this one errors.
+    #[serde(default)]
+    pub fallback: Option<String>,
+}
+
+impl ModelConfig {
+    /// Whether this model advertises `role`.
+    pub fn serves(&self, role: &ModelRole) -> bool {
+        self.roles.contains(role)
+    }
+
+    /// Resolve inherited fields against the top-level `[llm]` block.
+    pub fn resolved(&self, llm: &LlmConfig) -> ResolvedModel {
+        ResolvedModel {
+            name: self.name.clone(),
+            model: self.model.clone(),
+            provider: self.provider.unwrap_or(llm.provider),
+            base_url: self
+                .base_url
+                .clone()
+                .unwrap_or_else(|| llm.base_url.clone()),
+            api_key: self.api_key.clone().unwrap_or_else(|| llm.api_key.clone()),
+            temperature: self.temperature.or(Some(llm.temperature)),
+            max_tokens: self.max_tokens.or(llm.max_tokens),
+        }
+    }
+}
+
+/// A [`ModelConfig`] with every inherited field filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedModel {
+    pub name: String,
+    pub model: String,
+    pub provider: Provider,
+    pub base_url: String,
+    pub api_key: String,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u64>,
+}
+
+/// Process sizing and the hard memory bounds that keep a long-lived agent flat.
+///
+/// Every field here exists because something in an agent runtime grows without
+/// one: conversation history grows per turn, tool output grows per call, the
+/// transcript grows per run, and detached background runs grow per request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    /// Tokio worker threads. `0` means "one per core, capped at 4" -- the cap
+    /// matters because a container with a 1-core quota on a 64-core host would
+    /// otherwise spawn 64 threads and 64 stacks for no throughput at all.
+    #[serde(default)]
+    pub worker_threads: usize,
+
+    /// Ceiling on tokio's blocking pool.
+    #[serde(default = "defaults::max_blocking_threads")]
+    pub max_blocking_threads: usize,
+
+    /// Maximum agent runs executing at once, across every worker. This is what
+    /// bounds peak memory: each in-flight run holds a conversation history.
+    #[serde(default = "defaults::max_concurrent_runs")]
+    pub max_concurrent_runs: usize,
+
+    /// Bounded per-worker task queue. Backpressure rather than an unbounded
+    /// backlog: a queue that grows without limit is a memory leak with a
+    /// friendly name.
+    #[serde(default = "defaults::queue_capacity")]
+    pub queue_capacity: usize,
+
+    /// Maximum messages retained in a run's conversation history. Older turns
+    /// are compacted away once this is exceeded.
+    #[serde(default = "defaults::max_history_messages")]
+    pub max_history_messages: usize,
+
+    /// Maximum bytes of any single tool result fed back to the model. A tool
+    /// that returns a 200 MB file must not put 200 MB into the history.
+    #[serde(default = "defaults::max_tool_result_bytes")]
+    pub max_tool_result_bytes: usize,
+
+    /// Maximum tool invocations retained in the run transcript.
+    #[serde(default = "defaults::max_transcript_calls")]
+    pub max_transcript_calls: usize,
+}
+
+impl RuntimeConfig {
+    /// Worker-thread count actually used, resolving `0` to a capped default.
+    pub fn effective_worker_threads(&self) -> usize {
+        if self.worker_threads > 0 {
+            return self.worker_threads;
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(1)
+            .max(1)
+    }
+}
+
+/// Timeouts, retries, and circuit breaking.
+///
+/// The failure this configuration exists to prevent is not an error -- errors
+/// are reported and recovered from. It is an agent that is *stuck*: a tool call
+/// that never returns, a provider socket that hangs open, a run that keeps
+/// paying for turns long after it stopped making progress. Every one of those
+/// is a liveness bug, so every one gets a deadline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResilienceConfig {
+    /// Deadline for a single model completion.
+    #[serde(default = "defaults::llm_timeout_secs")]
+    pub llm_timeout_secs: u64,
+
+    /// Extra attempts after the first for a *retryable* provider failure.
+    #[serde(default = "defaults::llm_max_retries")]
+    pub llm_max_retries: u32,
+
+    /// Base backoff between provider attempts; doubles per attempt.
+    #[serde(default = "defaults::llm_backoff_ms")]
+    pub llm_backoff_ms: u64,
+
+    /// Ceiling on the doubling, so a long outage does not turn into a
+    /// multi-minute sleep inside a request.
+    #[serde(default = "defaults::llm_backoff_max_ms")]
+    pub llm_backoff_max_ms: u64,
+
+    /// Deadline for a single tool invocation.
+    #[serde(default = "defaults::tool_timeout_secs")]
+    pub tool_timeout_secs: u64,
+
+    /// Wall-clock deadline for one whole agent run. `0` disables it.
+    #[serde(default = "defaults::run_timeout_secs")]
+    pub run_timeout_secs: u64,
+
+    /// Consecutive provider failures that trip the breaker. `0` disables it.
+    #[serde(default = "defaults::breaker_threshold")]
+    pub breaker_threshold: u32,
+
+    /// How long the breaker stays open before probing the provider again.
+    #[serde(default = "defaults::breaker_cooldown_secs")]
+    pub breaker_cooldown_secs: u64,
+
+    /// A worker whose current run has made no progress for this long is
+    /// considered wedged and is cancelled. `0` disables the watchdog.
+    #[serde(default = "defaults::stall_timeout_secs")]
+    pub stall_timeout_secs: u64,
+}
+
+impl ResilienceConfig {
+    pub fn llm_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.llm_timeout_secs)
+    }
+
+    pub fn tool_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.tool_timeout_secs)
+    }
+
+    /// `None` when the run deadline is disabled.
+    pub fn run_timeout(&self) -> Option<std::time::Duration> {
+        (self.run_timeout_secs > 0).then(|| std::time::Duration::from_secs(self.run_timeout_secs))
+    }
+
+    pub fn stall_timeout(&self) -> Option<std::time::Duration> {
+        (self.stall_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.stall_timeout_secs))
+    }
+}
+
+/// Inter-agent messaging.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamConfig {
+    /// Whether workers can see and message each other.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Team name, reported in the roster and on heartbeats.
+    #[serde(default = "defaults::team_name")]
+    pub name: String,
+
+    /// Bounded inbox per member. A member that never reads its mail drops the
+    /// oldest message rather than growing forever.
+    #[serde(default = "defaults::inbox_capacity")]
+    pub inbox_capacity: usize,
+
+    /// Maximum bytes in one message body.
+    #[serde(default = "defaults::max_message_bytes")]
+    pub max_message_bytes: usize,
+
+    /// Roles permitted to delegate work to another member. Empty means every
+    /// role may delegate.
+    #[serde(default)]
+    pub delegate_roles: Vec<String>,
+}
+
+impl TeamConfig {
+    /// Whether `role` is allowed to hand work to another member.
+    pub fn may_delegate(&self, role: &str) -> bool {
+        self.delegate_roles.is_empty()
+            || self
+                .delegate_roles
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(role))
+    }
+}
+
+/// One agent worker running inside this process.
+///
+/// Workers are the unit of *isolation*: each has its own filesystem scope, its
+/// own skill set, its own system prompt, and its own model routing. That is what
+/// makes several of them in one container useful rather than merely parallel --
+/// a "researcher" that cannot write files and a "publisher" that can are
+/// meaningfully different agents, not two copies of one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkerConfig {
+    /// Unique name within the process; also the id prefix and routing key.
+    pub name: String,
+
+    /// Team role (`leader`, `researcher`, `reviewer`, ...). Used for
+    /// role-addressed messages and for delegation permissions.
+    #[serde(default = "defaults::worker_role")]
+    pub role: String,
+
+    /// Identical copies to start. Replicas share the configuration and differ
+    /// only by id, which is how a hot role gets more throughput.
+    #[serde(default = "defaults::replicas")]
+    pub replicas: usize,
+
+    /// One line describing what this worker is for. Published in the team
+    /// roster, so teammates can pick a recipient without hard-coded knowledge.
+    #[serde(default)]
+    pub description: String,
+
+    /// Capabilities advertised to teammates, e.g. `["sql", "reporting"]`.
+    #[serde(default)]
+    pub skills: Vec<String>,
+
+    /// System prompt override. Falls back to `llm.system_prompt`.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+
+    /// Path to a file holding the system prompt. Wins over `system_prompt`
+    /// when both are set, because a file is the more specific instruction.
+    #[serde(default)]
+    pub system_prompt_file: Option<String>,
+
+    /// Filesystem scope for this worker's `file_access` tool. Falls back to
+    /// `tools.file_root`.
+    #[serde(default)]
+    pub file_root: Option<String>,
+
+    /// If non-empty, only these tools are visible to this worker.
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+
+    /// Tools this worker may never call, on top of the global blacklist.
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+
+    /// Named model to use. Wins over `model_role`.
+    #[serde(default)]
+    pub model: Option<String>,
+
+    /// Model role to route through when no explicit model is named.
+    #[serde(default)]
+    pub model_role: Option<ModelRole>,
+
+    #[serde(default)]
+    pub max_turns: Option<usize>,
+
+    #[serde(default)]
+    pub temperature: Option<f64>,
+
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+
+    /// Whether this worker accepts externally triggered tasks. A worker that
+    /// only serves teammates sets this false and stays off the routing table.
+    #[serde(default = "defaults::bool_true")]
+    pub accepts_external: bool,
+}
+
+impl WorkerConfig {
+    /// A worker equivalent to the top-level single-agent configuration.
+    ///
+    /// Synthesized when no `[[workers]]` are declared, so an existing
+    /// deployment keeps behaving exactly as it did before workers existed.
+    pub fn implicit(service_name: &str) -> Self {
+        Self {
+            name: service_name.to_string(),
+            ..serde_json::from_value(serde_json::json!({
+                "name": service_name,
+                "model": serde_json::Value::Null,
+            }))
+            .expect("every remaining field has a serde default")
+        }
+    }
+
+    /// Expand `replicas` into one concrete worker per copy.
+    ///
+    /// A single replica keeps the bare name so that routing, logs, and
+    /// dashboards do not gain a `-1` suffix the operator never wrote.
+    pub fn expand(&self) -> Vec<WorkerConfig> {
+        if self.replicas <= 1 {
+            return vec![self.clone()];
+        }
+        (1..=self.replicas)
+            .map(|n| {
+                let mut copy = self.clone();
+                copy.name = format!("{}-{n}", self.name);
+                copy.replicas = 1;
+                copy
+            })
+            .collect()
+    }
+
+    /// Resolve the system prompt, reading `system_prompt_file` when set.
+    ///
+    /// A missing or unreadable prompt file is an error rather than a silent
+    /// fallback: running an agent with the wrong instructions is worse than
+    /// not starting it.
+    pub fn resolve_system_prompt(&self, fallback: &str) -> Result<String> {
+        if let Some(path) = self.system_prompt_file.as_deref().map(str::trim)
+            && !path.is_empty()
+        {
+            return std::fs::read_to_string(path).map_err(|e| {
+                MinionError::Config(format!(
+                    "worker `{}`: cannot read system_prompt_file `{path}`: {e}",
+                    self.name
+                ))
+            });
+        }
+        Ok(self
+            .system_prompt
+            .clone()
+            .unwrap_or_else(|| fallback.to_string()))
+    }
 }
 
 /// Root configuration object.
@@ -228,7 +699,34 @@ pub struct Config {
     /// Service name attached to logs and heartbeats.
     #[serde(default = "defaults::service_name")]
     pub service_name: String,
+
+    /// Pin this instance's id instead of generating one at startup.
+    ///
+    /// Generation is the right default -- ids must be unique across a fleet
+    /// nobody wants to hand-name -- but an operator matching an external
+    /// inventory needs the escape hatch.
+    #[serde(default)]
+    pub instance_id: Option<String>,
+
     pub llm: LlmConfig,
+
+    /// Named model endpoints, routable by role.
+    #[serde(default)]
+    pub models: Vec<ModelConfig>,
+
+    /// Agent workers to run in this process.
+    #[serde(default)]
+    pub workers: Vec<WorkerConfig>,
+
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+
+    #[serde(default)]
+    pub resilience: ResilienceConfig,
+
+    #[serde(default)]
+    pub team: TeamConfig,
+
     pub kafka: KafkaConfig,
     pub server: ServerConfig,
     pub cron: CronConfig,
@@ -251,7 +749,7 @@ mod defaults {
         "gpt-5.2-mini".into()
     }
     pub fn max_turns() -> usize {
-        12
+        50
     }
     pub fn temperature() -> f64 {
         0.1
@@ -308,6 +806,9 @@ mod defaults {
     pub fn heartbeat_secs() -> u64 {
         60
     }
+    pub fn trace_buffer() -> usize {
+        crate::monitor::trace::DEFAULT_BUFFER
+    }
     pub fn shutdown_grace_secs() -> u64 {
         30
     }
@@ -316,6 +817,66 @@ mod defaults {
     }
     pub fn bool_true() -> bool {
         true
+    }
+    pub fn max_blocking_threads() -> usize {
+        4
+    }
+    pub fn max_concurrent_runs() -> usize {
+        4
+    }
+    pub fn queue_capacity() -> usize {
+        64
+    }
+    pub fn max_history_messages() -> usize {
+        40
+    }
+    pub fn max_tool_result_bytes() -> usize {
+        8 * 1024
+    }
+    pub fn max_transcript_calls() -> usize {
+        100
+    }
+    pub fn llm_timeout_secs() -> u64 {
+        120
+    }
+    pub fn llm_max_retries() -> u32 {
+        2
+    }
+    pub fn llm_backoff_ms() -> u64 {
+        500
+    }
+    pub fn llm_backoff_max_ms() -> u64 {
+        8_000
+    }
+    pub fn tool_timeout_secs() -> u64 {
+        60
+    }
+    pub fn run_timeout_secs() -> u64 {
+        900
+    }
+    pub fn breaker_threshold() -> u32 {
+        5
+    }
+    pub fn breaker_cooldown_secs() -> u64 {
+        30
+    }
+    pub fn stall_timeout_secs() -> u64 {
+        600
+    }
+    pub fn team_name() -> String {
+        "minion-team".into()
+    }
+    pub fn inbox_capacity() -> usize {
+        64
+    }
+    pub fn max_message_bytes() -> usize {
+        4 * 1024
+    }
+    pub fn worker_role() -> String {
+        "worker".into()
+    }
+    pub fn replicas() -> usize {
+        1
     }
 }
 
@@ -339,12 +900,21 @@ default_via_serde!(ServerConfig);
 default_via_serde!(CronConfig);
 default_via_serde!(ToolsConfig);
 default_via_serde!(ObservabilityConfig);
+default_via_serde!(RuntimeConfig);
+default_via_serde!(ResilienceConfig);
+default_via_serde!(TeamConfig);
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             service_name: defaults::service_name(),
+            instance_id: None,
             llm: LlmConfig::default(),
+            models: Vec::new(),
+            workers: Vec::new(),
+            runtime: RuntimeConfig::default(),
+            resilience: ResilienceConfig::default(),
+            team: TeamConfig::default(),
             kafka: KafkaConfig::default(),
             server: ServerConfig::default(),
             cron: CronConfig::default(),
@@ -363,8 +933,17 @@ impl Config {
     ///
     /// Split out from [`Config::load`] so tests can substitute their own layers.
     pub fn figment() -> Figment {
+        // An explicit path matters once configuration stops being a handful of
+        // env vars: a multi-worker team is a real file, and in a container it
+        // arrives on a mounted volume rather than next to the binary.
+        let path = std::env::var("MINION_CONFIG").unwrap_or_else(|_| "minion.toml".to_string());
+        Self::figment_at(&path)
+    }
+
+    /// The layered figment reading `path` as its file layer.
+    pub fn figment_at(path: &str) -> Figment {
         let mut fig = Figment::from(Serialized::defaults(Config::default()))
-            .merge(Toml::file("minion.toml"))
+            .merge(Toml::file(path))
             .merge(Env::prefixed("MINION_").split("__"));
 
         // Convenience aliases so the runtime drops into existing deployments
@@ -414,6 +993,135 @@ impl Config {
                 "tools.max_file_bytes must be at least 1".into(),
             ));
         }
+        if self.runtime.max_concurrent_runs == 0 {
+            return Err(MinionError::Config(
+                "runtime.max_concurrent_runs must be at least 1".into(),
+            ));
+        }
+        if self.runtime.queue_capacity == 0 {
+            return Err(MinionError::Config(
+                "runtime.queue_capacity must be at least 1".into(),
+            ));
+        }
+        // Four is the floor at which compaction still leaves a usable
+        // conversation: the task, the elision notice, and one intact
+        // tool-call/tool-result pair.
+        if self.runtime.max_history_messages < 4 {
+            return Err(MinionError::Config(
+                "runtime.max_history_messages must be at least 4 (task, elision notice, and one tool call/result pair)".into(),
+            ));
+        }
+        if self.runtime.max_tool_result_bytes == 0 {
+            return Err(MinionError::Config(
+                "runtime.max_tool_result_bytes must be at least 1".into(),
+            ));
+        }
+        if self.resilience.llm_timeout_secs == 0 {
+            return Err(MinionError::Config(
+                "resilience.llm_timeout_secs must be at least 1 (0 would mean \"never wait\")"
+                    .into(),
+            ));
+        }
+        if self.resilience.tool_timeout_secs == 0 {
+            return Err(MinionError::Config(
+                "resilience.tool_timeout_secs must be at least 1".into(),
+            ));
+        }
+        if self.team.inbox_capacity == 0 {
+            return Err(MinionError::Config(
+                "team.inbox_capacity must be at least 1".into(),
+            ));
+        }
+
+        // --- models -------------------------------------------------------
+        let mut model_names = std::collections::BTreeSet::new();
+        for model in &self.models {
+            if model.name.trim().is_empty() {
+                return Err(MinionError::Config("every model needs a name".into()));
+            }
+            if model.model.trim().is_empty() {
+                return Err(MinionError::Config(format!(
+                    "model `{}` has an empty `model` id",
+                    model.name
+                )));
+            }
+            if !model_names.insert(model.name.as_str()) {
+                return Err(MinionError::Config(format!(
+                    "duplicate model name: {}",
+                    model.name
+                )));
+            }
+        }
+        for model in &self.models {
+            if let Some(fallback) = &model.fallback {
+                if fallback == &model.name {
+                    return Err(MinionError::Config(format!(
+                        "model `{}` falls back to itself",
+                        model.name
+                    )));
+                }
+                if !model_names.contains(fallback.as_str()) {
+                    return Err(MinionError::Config(format!(
+                        "model `{}` falls back to unknown model `{fallback}`",
+                        model.name
+                    )));
+                }
+            }
+        }
+
+        // --- workers ------------------------------------------------------
+        let catalogue = self.effective_models();
+        let known: std::collections::BTreeSet<&str> =
+            catalogue.iter().map(|m| m.name.as_str()).collect();
+        let mut worker_names = std::collections::BTreeSet::new();
+        for worker in &self.workers {
+            if worker.name.trim().is_empty() {
+                return Err(MinionError::Config("every worker needs a name".into()));
+            }
+            if worker.replicas == 0 {
+                return Err(MinionError::Config(format!(
+                    "worker `{}` has replicas = 0; remove it instead",
+                    worker.name
+                )));
+            }
+            if let Some(max_turns) = worker.max_turns
+                && max_turns == 0
+            {
+                return Err(MinionError::Config(format!(
+                    "worker `{}`: max_turns must be at least 1",
+                    worker.name
+                )));
+            }
+            // A typo'd model name would otherwise surface as a 404 from the
+            // provider on this worker's first task, hours after deploy.
+            if let Some(model) = &worker.model
+                && !known.contains(model.as_str())
+            {
+                return Err(MinionError::Config(format!(
+                    "worker `{}` references unknown model `{model}`",
+                    worker.name
+                )));
+            }
+            if let Some(role) = &worker.model_role
+                && !catalogue.iter().any(|m| m.serves(role))
+            {
+                return Err(MinionError::Config(format!(
+                    "worker `{}` wants model role `{role}`, which no model serves",
+                    worker.name
+                )));
+            }
+        }
+        // Expanded, because replicas of `api` and a worker literally named
+        // `api-2` would collide in the routing table.
+        for worker in self.effective_workers() {
+            if !worker_names.insert(worker.name.clone()) {
+                return Err(MinionError::Config(format!(
+                    "duplicate worker name: {}",
+                    worker.name
+                )));
+            }
+        }
+
         // A duplicate MCP server name would make tool namespacing ambiguous.
         let mut seen = std::collections::BTreeSet::new();
         for server in &self.tools.mcp_servers {
@@ -425,6 +1133,71 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// The model catalogue actually used at runtime.
+    ///
+    /// When no `[[models]]` are declared, the legacy `[llm]` pair is presented
+    /// as a two-model catalogue. That is what lets role-based routing work for
+    /// a deployment that never heard of roles: `planning` and `coding` land on
+    /// the primary model, `fast` and `summary` on the cheap one.
+    pub fn effective_models(&self) -> Vec<ModelConfig> {
+        if !self.models.is_empty() {
+            return self.models.clone();
+        }
+
+        let primary = ModelConfig {
+            name: "primary".into(),
+            model: self.llm.primary_model.clone(),
+            provider: Some(self.llm.provider),
+            base_url: Some(self.llm.base_url.clone()),
+            api_key: Some(self.llm.api_key.clone()),
+            roles: vec![
+                ModelRole::new(ModelRole::DEFAULT),
+                ModelRole::new(ModelRole::PLANNING),
+                ModelRole::new(ModelRole::CODING),
+            ],
+            description: "Primary reasoning and tool-orchestration model.".into(),
+            temperature: Some(self.llm.temperature),
+            max_tokens: self.llm.max_tokens,
+            fallback: (self.llm.fallback_enabled && self.llm.fast_model != self.llm.primary_model)
+                .then(|| "fast".to_string()),
+        };
+
+        if self.llm.fast_model == self.llm.primary_model {
+            return vec![primary];
+        }
+
+        vec![
+            primary,
+            ModelConfig {
+                name: "fast".into(),
+                model: self.llm.fast_model.clone(),
+                provider: Some(self.llm.provider),
+                base_url: Some(self.llm.base_url.clone()),
+                api_key: Some(self.llm.api_key.clone()),
+                roles: vec![
+                    ModelRole::new(ModelRole::FAST),
+                    ModelRole::new(ModelRole::SUMMARY),
+                ],
+                description: "Cheap, fast model for simple work and fallback.".into(),
+                temperature: Some(self.llm.temperature),
+                max_tokens: self.llm.max_tokens,
+                fallback: None,
+            },
+        ]
+    }
+
+    /// The workers actually started, with `replicas` expanded.
+    ///
+    /// An empty `[[workers]]` list yields exactly one worker configured from
+    /// the top-level settings, so adding worker support changed no existing
+    /// deployment's behaviour.
+    pub fn effective_workers(&self) -> Vec<WorkerConfig> {
+        if self.workers.is_empty() {
+            return vec![WorkerConfig::implicit(&self.service_name)];
+        }
+        self.workers.iter().flat_map(WorkerConfig::expand).collect()
     }
 
     /// Whether any long-running trigger is enabled.
@@ -454,7 +1227,7 @@ mod tests {
     fn defaults_are_self_consistent_and_valid() {
         let config = Config::from_figment(base()).expect("defaults must validate");
         assert_eq!(config.service_name, "minion");
-        assert_eq!(config.llm.max_turns, 12);
+        assert_eq!(config.llm.max_turns, 50);
         assert_eq!(config.llm.provider, Provider::OpenAi);
         assert_eq!(config.observability.heartbeat_secs, 60);
         // Triggers are opt-in: a bare `minion` must not start listening on
@@ -539,6 +1312,537 @@ mod tests {
         assert_eq!(servers[0].name(), "files");
         assert_eq!(servers[1].name(), "crm");
         assert!(matches!(servers[1], McpServerConfig::Http { .. }));
+    }
+
+    // -----------------------------------------------------------------
+    // Model catalogue
+    // -----------------------------------------------------------------
+
+    fn model(name: &str, roles: &[&str]) -> ModelConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "model": format!("{name}-v1"),
+            "roles": roles,
+        }))
+        .expect("valid model")
+    }
+
+    #[test]
+    fn a_single_model_deployment_still_gets_role_routing() {
+        // No `[[models]]` at all: the legacy `[llm]` pair has to present itself
+        // as a catalogue, or every role lookup in the runtime would fail on a
+        // configuration that was valid yesterday.
+        let config = Config::from_figment(base()).expect("defaults validate");
+        let catalogue = config.effective_models();
+
+        assert_eq!(catalogue.len(), 2, "primary and fast");
+        let planning = catalogue
+            .iter()
+            .find(|m| m.serves(&ModelRole::new("planning")))
+            .expect("planning must route somewhere");
+        assert_eq!(planning.model, config.llm.primary_model);
+
+        let summary = catalogue
+            .iter()
+            .find(|m| m.serves(&ModelRole::new("summary")))
+            .expect("summary must route somewhere");
+        assert_eq!(summary.model, config.llm.fast_model);
+    }
+
+    #[test]
+    fn identical_primary_and_fast_models_collapse_to_one_entry() {
+        let config =
+            Config::from_figment(base().merge(("llm.fast_model", "gpt-5.2"))).expect("validates");
+        assert_eq!(config.llm.primary_model, "gpt-5.2");
+        assert_eq!(
+            config.effective_models().len(),
+            1,
+            "one endpoint should not be listed twice"
+        );
+    }
+
+    #[test]
+    fn declared_models_replace_the_implicit_catalogue() {
+        let models = vec![
+            model("planner", &["planning", "default"]),
+            model("coder", &["coding"]),
+        ];
+        let config =
+            Config::from_figment(base().merge(("models", models))).expect("models validate");
+
+        let catalogue = config.effective_models();
+        assert_eq!(catalogue.len(), 2);
+        assert_eq!(catalogue[0].name, "planner");
+        assert!(catalogue[1].serves(&ModelRole::new("coding")));
+    }
+
+    #[test]
+    fn a_model_inherits_endpoint_and_credential_from_the_llm_block() {
+        // The common shape is one gateway, many model ids: repeating the key on
+        // every entry is how a rotation gets half-applied.
+        let llm = LlmConfig {
+            api_key: "sk-shared".into(),
+            base_url: "https://gateway.internal/v1".into(),
+            ..Default::default()
+        };
+
+        let entry = model("coder", &["coding"]);
+        let resolved = entry.resolved(&llm);
+
+        assert_eq!(resolved.api_key, "sk-shared");
+        assert_eq!(resolved.base_url, "https://gateway.internal/v1");
+        assert_eq!(resolved.model, "coder-v1");
+    }
+
+    #[test]
+    fn a_model_may_override_endpoint_and_credential() {
+        let llm = LlmConfig::default();
+        let entry: ModelConfig = serde_json::from_value(serde_json::json!({
+            "name": "local",
+            "model": "qwen3-32b",
+            "base_url": "http://vllm:8000/v1",
+            "api_key": "local-key",
+            "provider": "openai_responses",
+            "roles": ["summary"],
+            "description": "on-prem summarizer",
+        }))
+        .expect("valid");
+
+        let resolved = entry.resolved(&llm);
+        assert_eq!(resolved.base_url, "http://vllm:8000/v1");
+        assert_eq!(resolved.api_key, "local-key");
+        assert_eq!(resolved.provider, Provider::OpenAiResponses);
+    }
+
+    #[test]
+    fn model_roles_are_case_insensitive() {
+        // Config is hand-written; `Coding` and `coding` must not be two roles.
+        let entry: ModelConfig = serde_json::from_value(serde_json::json!({
+            "name": "c", "model": "m", "roles": ["Coding", " SUMMARY "],
+        }))
+        .expect("valid");
+        assert!(entry.serves(&ModelRole::new("coding")));
+        assert!(entry.serves(&ModelRole::new("summary")));
+    }
+
+    #[test]
+    fn duplicate_model_names_are_rejected() {
+        let models = vec![
+            model("planner", &["planning"]),
+            model("planner", &["coding"]),
+        ];
+        let err =
+            Config::from_figment(base().merge(("models", models))).expect_err("ambiguous routing");
+        assert!(err.to_string().contains("duplicate model name"));
+    }
+
+    #[test]
+    fn a_model_falling_back_to_an_unknown_model_is_rejected() {
+        let mut entry = model("planner", &["planning"]);
+        entry.fallback = Some("ghost".into());
+        let err = Config::from_figment(base().merge(("models", vec![entry])))
+            .expect_err("dangling fallback");
+        assert!(err.to_string().contains("unknown model `ghost`"));
+    }
+
+    #[test]
+    fn a_model_falling_back_to_itself_is_rejected() {
+        let mut entry = model("planner", &["planning"]);
+        entry.fallback = Some("planner".into());
+        let err = Config::from_figment(base().merge(("models", vec![entry])))
+            .expect_err("self-fallback is an infinite loop waiting to happen");
+        assert!(err.to_string().contains("falls back to itself"));
+    }
+
+    // -----------------------------------------------------------------
+    // Workers
+    // -----------------------------------------------------------------
+
+    fn worker(name: &str) -> WorkerConfig {
+        serde_json::from_value(serde_json::json!({"name": name})).expect("valid worker")
+    }
+
+    #[test]
+    fn no_declared_workers_yields_one_implicit_worker() {
+        // Backwards compatibility: a config written before workers existed must
+        // still run exactly one agent.
+        let config = Config::from_figment(base()).expect("validates");
+        let workers = config.effective_workers();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].name, "minion");
+        assert_eq!(workers[0].role, "worker");
+        assert!(workers[0].accepts_external);
+    }
+
+    #[test]
+    fn replicas_expand_into_distinctly_named_workers() {
+        let mut hot = worker("indexer");
+        hot.replicas = 3;
+        let config = Config::from_figment(base().merge(("workers", vec![hot]))).expect("validates");
+
+        let names: Vec<String> = config
+            .effective_workers()
+            .into_iter()
+            .map(|w| w.name)
+            .collect();
+        assert_eq!(names, vec!["indexer-1", "indexer-2", "indexer-3"]);
+    }
+
+    #[test]
+    fn a_single_replica_keeps_its_bare_name() {
+        // Routing keys and dashboards should not gain a `-1` nobody wrote.
+        let config = Config::from_figment(base().merge(("workers", vec![worker("solo")])))
+            .expect("validates");
+        assert_eq!(config.effective_workers()[0].name, "solo");
+    }
+
+    #[test]
+    fn workers_carry_their_own_scope_skills_and_prompt() {
+        let declared: WorkerConfig = serde_json::from_value(serde_json::json!({
+            "name": "researcher",
+            "role": "researcher",
+            "description": "reads and summarizes",
+            "skills": ["search", "summarize"],
+            "system_prompt": "You research. You never write files.",
+            "file_root": "./workspace/research",
+            "deny_tools": ["kafka_publish"],
+            "model_role": "summary",
+            "max_turns": 5,
+            "accepts_external": false,
+        }))
+        .expect("valid worker");
+
+        let config =
+            Config::from_figment(base().merge(("workers", vec![declared]))).expect("validates");
+        let w = &config.effective_workers()[0];
+
+        assert_eq!(w.role, "researcher");
+        assert_eq!(w.file_root.as_deref(), Some("./workspace/research"));
+        assert_eq!(w.deny_tools, vec!["kafka_publish"]);
+        assert_eq!(w.skills, vec!["search", "summarize"]);
+        assert_eq!(w.max_turns, Some(5));
+        assert!(!w.accepts_external, "team-only workers stay off routing");
+        assert_eq!(
+            w.resolve_system_prompt("fallback").unwrap(),
+            "You research. You never write files."
+        );
+    }
+
+    #[test]
+    fn a_worker_without_a_prompt_inherits_the_global_one() {
+        let w = worker("plain");
+        assert_eq!(
+            w.resolve_system_prompt("global prompt").unwrap(),
+            "global prompt"
+        );
+    }
+
+    #[test]
+    fn a_prompt_file_is_read_and_wins_over_the_inline_prompt() {
+        // Long prompts belong in files; when both are present the file is the
+        // more specific instruction.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("prompt.txt");
+        std::fs::write(&path, "from the file").expect("write");
+
+        let mut w = worker("filed");
+        w.system_prompt = Some("inline".into());
+        w.system_prompt_file = Some(path.to_string_lossy().into_owned());
+
+        assert_eq!(w.resolve_system_prompt("global").unwrap(), "from the file");
+    }
+
+    #[test]
+    fn an_unreadable_prompt_file_fails_rather_than_silently_falling_back() {
+        // Running an agent with the wrong instructions is worse than not
+        // starting it.
+        let mut w = worker("filed");
+        w.system_prompt_file = Some("/nonexistent/prompt.txt".into());
+        let err = w
+            .resolve_system_prompt("global")
+            .expect_err("must fail loudly");
+        assert!(err.to_string().contains("system_prompt_file"));
+    }
+
+    #[test]
+    fn duplicate_worker_names_are_rejected_including_after_expansion() {
+        let mut hot = worker("api");
+        hot.replicas = 2;
+        let clashing = worker("api-2");
+        let err = Config::from_figment(base().merge(("workers", vec![hot, clashing])))
+            .expect_err("expanded names collide in the routing table");
+        assert!(err.to_string().contains("duplicate worker name"));
+    }
+
+    #[test]
+    fn zero_replicas_is_rejected() {
+        let mut w = worker("ghost");
+        w.replicas = 0;
+        let err = Config::from_figment(base().merge(("workers", vec![w])))
+            .expect_err("a worker that never starts is a config bug");
+        assert!(err.to_string().contains("replicas"));
+    }
+
+    #[test]
+    fn a_worker_referencing_an_unknown_model_is_rejected_at_boot() {
+        let mut w = worker("typo");
+        w.model = Some("gpt-5.2-turbooo".into());
+        let err = Config::from_figment(base().merge(("workers", vec![w])))
+            .expect_err("would surface as a provider 404 hours after deploy");
+        assert!(err.to_string().contains("unknown model"));
+    }
+
+    #[test]
+    fn a_worker_wanting_an_unserved_role_is_rejected_at_boot() {
+        let mut w = worker("vision");
+        w.model_role = Some(ModelRole::new("vision"));
+        let err = Config::from_figment(base().merge(("workers", vec![w])))
+            .expect_err("no model serves `vision`");
+        assert!(err.to_string().contains("no model serves"));
+    }
+
+    #[test]
+    fn a_worker_may_name_a_declared_model() {
+        let models = vec![model("coder", &["coding"])];
+        let mut w = worker("dev");
+        w.model = Some("coder".into());
+        let config =
+            Config::from_figment(base().merge(("models", models)).merge(("workers", vec![w])))
+                .expect("validates");
+        assert_eq!(
+            config.effective_workers()[0].model.as_deref(),
+            Some("coder")
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Runtime, resilience, team
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn memory_bounds_have_safe_defaults() {
+        let config = Config::from_figment(base()).expect("validates");
+        assert_eq!(config.runtime.max_history_messages, 40);
+        assert_eq!(config.runtime.max_tool_result_bytes, 8 * 1024);
+        assert_eq!(config.runtime.max_transcript_calls, 100);
+        assert_eq!(config.runtime.max_concurrent_runs, 4);
+        assert_eq!(config.runtime.queue_capacity, 64);
+    }
+
+    #[test]
+    fn auto_worker_threads_are_capped_so_a_small_quota_stays_small() {
+        // A 1-core container on a 64-core host must not allocate 64 stacks.
+        let runtime = RuntimeConfig::default();
+        assert_eq!(runtime.worker_threads, 0, "0 means auto");
+        let effective = runtime.effective_worker_threads();
+        assert!((1..=4).contains(&effective), "got {effective}");
+    }
+
+    #[test]
+    fn explicit_worker_threads_are_honoured() {
+        let config =
+            Config::from_figment(base().merge(("runtime.worker_threads", 2))).expect("validates");
+        assert_eq!(config.runtime.effective_worker_threads(), 2);
+    }
+
+    #[test]
+    fn a_history_too_small_to_hold_an_exchange_is_rejected() {
+        // Below four, compaction cannot keep the task, the elision notice, and
+        // one intact call/result pair -- the model would re-fetch forever.
+        let err = Config::from_figment(base().merge(("runtime.max_history_messages", 3)))
+            .expect_err("too small to hold an exchange");
+        assert!(err.to_string().contains("max_history_messages"));
+        assert!(Config::from_figment(base().merge(("runtime.max_history_messages", 4))).is_ok());
+    }
+
+    #[test]
+    fn a_zero_queue_capacity_is_rejected() {
+        let err = Config::from_figment(base().merge(("runtime.queue_capacity", 0)))
+            .expect_err("a zero queue accepts nothing");
+        assert!(err.to_string().contains("queue_capacity"));
+    }
+
+    #[test]
+    fn resilience_defaults_bound_every_wait() {
+        let config = Config::from_figment(base()).expect("validates");
+        let r = &config.resilience;
+        assert_eq!(r.llm_timeout(), std::time::Duration::from_secs(120));
+        assert_eq!(r.tool_timeout(), std::time::Duration::from_secs(60));
+        assert_eq!(r.run_timeout(), Some(std::time::Duration::from_secs(900)));
+        assert_eq!(r.stall_timeout(), Some(std::time::Duration::from_secs(600)));
+        assert_eq!(r.llm_max_retries, 2);
+        assert_eq!(r.breaker_threshold, 5);
+    }
+
+    #[test]
+    fn a_zero_run_timeout_means_no_deadline() {
+        // Some batch jobs legitimately run for hours; opting out must be
+        // possible without setting an absurd number.
+        let config = Config::from_figment(base().merge(("resilience.run_timeout_secs", 0)))
+            .expect("validates");
+        assert_eq!(config.resilience.run_timeout(), None);
+        assert!(config.resilience.stall_timeout().is_some());
+    }
+
+    #[test]
+    fn a_zero_llm_timeout_is_rejected() {
+        let err = Config::from_figment(base().merge(("resilience.llm_timeout_secs", 0)))
+            .expect_err("no timeout is how an agent wedges forever");
+        assert!(err.to_string().contains("llm_timeout_secs"));
+    }
+
+    #[test]
+    fn every_role_may_delegate_by_default() {
+        let team = TeamConfig::default();
+        assert!(team.may_delegate("leader"));
+        assert!(team.may_delegate("worker"));
+    }
+
+    #[test]
+    fn delegation_can_be_restricted_to_named_roles() {
+        // Otherwise any worker can conscript the whole team, and a prompt
+        // injection turns one compromised agent into all of them.
+        let config = Config::from_figment(base().merge(("team.delegate_roles", vec!["leader"])))
+            .expect("validates");
+        assert!(config.team.may_delegate("leader"));
+        assert!(
+            config.team.may_delegate("LEADER"),
+            "role names are labels, not identifiers"
+        );
+        assert!(!config.team.may_delegate("researcher"));
+    }
+
+    #[test]
+    fn tool_blacklist_and_allowlist_are_configurable() {
+        let config = Config::from_figment(
+            base()
+                .merge(("tools.denied", vec!["sql_query"]))
+                .merge(("tools.allowed", vec!["file_access", "sql_query"])),
+        )
+        .expect("validates");
+        assert_eq!(config.tools.denied, vec!["sql_query"]);
+        assert_eq!(config.tools.allowed.len(), 2);
+    }
+
+    #[test]
+    fn an_instance_id_may_be_pinned() {
+        let config =
+            Config::from_figment(base().merge(("instance_id", "prod-7"))).expect("validates");
+        assert_eq!(config.instance_id.as_deref(), Some("prod-7"));
+        assert_eq!(Config::default().instance_id, None, "generated by default");
+    }
+
+    #[test]
+    fn a_toml_file_configures_a_whole_team() {
+        // The shape an operator actually writes for a multi-agent deployment;
+        // worth pinning down as a file rather than only as struct literals,
+        // because TOML's array-of-tables syntax is where these get typo'd.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("minion.toml");
+        std::fs::write(
+            &path,
+            r#"
+service_name = "ops-agents"
+
+[llm]
+api_key = "sk-shared"
+system_prompt = "You are an operations agent."
+
+[team]
+enabled = true
+name = "ops"
+delegate_roles = ["leader"]
+
+[runtime]
+max_concurrent_runs = 2
+
+[tools]
+denied = ["sql_query"]
+
+[[models]]
+name = "planner"
+model = "gpt-5.2"
+roles = ["default", "planning"]
+description = "Deep reasoning and delegation."
+fallback = "local"
+
+[[models]]
+name = "local"
+model = "qwen3-32b"
+base_url = "http://vllm:8000/v1"
+roles = ["summary", "fast"]
+description = "On-prem summarizer."
+
+[[workers]]
+name = "lead"
+role = "leader"
+description = "Breaks work down and delegates it."
+model_role = "planning"
+
+[[workers]]
+name = "researcher"
+role = "researcher"
+replicas = 2
+skills = ["search", "summarize"]
+model_role = "summary"
+file_root = "./workspace/research"
+deny_tools = ["kafka_publish"]
+accepts_external = false
+"#,
+        )
+        .expect("write config");
+
+        let config = Config::from_figment(Config::figment_at(path.to_str().unwrap()))
+            .expect("the file must parse and validate");
+
+        assert_eq!(config.service_name, "ops-agents");
+        assert!(config.team.enabled);
+        assert!(!config.team.may_delegate("researcher"));
+        assert_eq!(config.runtime.max_concurrent_runs, 2);
+        assert_eq!(config.tools.denied, vec!["sql_query"]);
+
+        assert_eq!(config.models.len(), 2);
+        assert_eq!(config.models[0].fallback.as_deref(), Some("local"));
+        assert!(config.models[1].serves(&ModelRole::new("summary")));
+
+        // Replicas expand, and the team-only worker stays off external routing.
+        let workers = config.effective_workers();
+        assert_eq!(
+            workers.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
+            vec!["lead", "researcher-1", "researcher-2"]
+        );
+        assert!(workers[0].accepts_external);
+        assert!(!workers[1].accepts_external);
+        assert_eq!(workers[1].deny_tools, vec!["kafka_publish"]);
+    }
+
+    #[test]
+    fn the_shipped_example_config_is_valid() {
+        // Documentation that does not parse is worse than none: an operator
+        // copies it, the process refuses to start, and the example is what
+        // they trusted. This test is what stops the example drifting.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/minion.example.toml");
+        let config = Config::from_figment(Config::figment_at(path))
+            .expect("minion.example.toml must parse and validate");
+
+        assert!(config.team.enabled);
+        assert_eq!(config.models.len(), 3);
+        assert_eq!(
+            config
+                .effective_workers()
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["lead", "researcher-1", "researcher-2", "publisher"]
+        );
+    }
+
+    #[test]
+    fn a_missing_config_file_is_not_an_error() {
+        // Env-only deployments are the common case in a container.
+        let config = Config::from_figment(Config::figment_at("/nonexistent/minion.toml"))
+            .expect("absence is normal");
+        assert_eq!(config.service_name, "minion");
     }
 
     #[test]

@@ -1,1 +1,6 @@
 /target
+
+# Local env with real secrets (example is tracked)
+.env
+.env.*
+!.env.example

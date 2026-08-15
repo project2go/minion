@@ -8,14 +8,18 @@ use crate::llm::r#loop::RunOutcome;
 use crate::runtime::AppState;
 
 /// Run one prompt and return the outcome.
+///
+/// `worker` routes to a named worker or `role:<role>`; without it the task goes
+/// to the least loaded worker that accepts external work.
 pub async fn run_once(
     state: &AppState,
     prompt: String,
     correlation_id: Option<String>,
+    worker: Option<&str>,
 ) -> RunOutcome {
-    let outcome = RunOutcome::from_result(state.agent.run(prompt).await, correlation_id);
-    state.health.record_run(outcome.ok);
-    outcome
+    // Run counting happens inside the worker, which is the only place that
+    // knows whether a run completed, failed, or was cancelled.
+    state.execute(worker, prompt, correlation_id).await
 }
 
 /// Render an outcome for a terminal or a log pipeline.
@@ -49,9 +53,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_successful_run_prints_only_the_answer() {
-        let state =
-            AppState::for_test(Arc::new(ScriptedBrain::always_text("m", "42 users synced")));
-        let outcome = run_once(&state, "sync".into(), None).await;
+        let (state, _workers) =
+            AppState::started(Arc::new(ScriptedBrain::always_text("m", "42 users synced")));
+        let outcome = run_once(&state, "sync".into(), None, None).await;
 
         assert_eq!(render(&outcome, false), "42 users synced");
         assert_eq!(exit_code(&outcome), 0);
@@ -59,8 +63,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_run_exits_nonzero_so_ci_notices() {
-        let state = AppState::for_test(Arc::new(ScriptedBrain::always_failing("m", "no api key")));
-        let outcome = run_once(&state, "sync".into(), None).await;
+        let (state, _workers) =
+            AppState::started(Arc::new(ScriptedBrain::always_failing("m", "no api key")));
+        let outcome = run_once(&state, "sync".into(), None, None).await;
 
         assert_eq!(exit_code(&outcome), 1);
         assert!(render(&outcome, false).contains("no api key"));
@@ -68,13 +73,28 @@ mod tests {
 
     #[tokio::test]
     async fn json_mode_emits_the_full_transcript() {
-        let state = AppState::for_test(Arc::new(ScriptedBrain::always_text("m", "ok")));
-        let outcome = run_once(&state, "go".into(), Some("cli-1".into())).await;
+        let (state, _workers) = AppState::started(Arc::new(ScriptedBrain::always_text("m", "ok")));
+        let outcome = run_once(&state, "go".into(), Some("cli-1".into()), None).await;
 
         let rendered = render(&outcome, true);
         let parsed: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["correlation_id"], "cli-1");
         assert!(parsed["tool_calls"].is_array());
+        assert_eq!(
+            parsed["agent_id"], "minion-test.worker",
+            "results name their agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_worker_is_reported_as_a_failed_outcome() {
+        // A routing mistake must come back as an ordinary failure envelope, not
+        // as a panic or a hang.
+        let (state, _workers) = AppState::started(Arc::new(ScriptedBrain::always_text("m", "ok")));
+        let outcome = run_once(&state, "go".into(), None, Some("ghost")).await;
+
+        assert_eq!(exit_code(&outcome), 1);
+        assert!(render(&outcome, false).contains("no worker matches"));
     }
 }

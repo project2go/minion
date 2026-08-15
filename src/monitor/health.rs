@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -21,12 +22,29 @@ use axum::routing::get;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
+use crate::id::InstanceId;
+
+/// Something that can describe the running agent in detail.
+///
+/// Kept as a trait so the monitor module stays independent of workers and
+/// teams: health must be the one subsystem that cannot be broken by a change
+/// elsewhere, because it is what an operator reads when everything else is
+/// already broken.
+#[async_trait]
+pub trait StatusSource: Send + Sync {
+    async fn status(&self) -> serde_json::Value;
+}
+
 /// Process-wide health state, shared with every trigger.
 pub struct HealthState {
     ready: AtomicBool,
     draining: AtomicBool,
     started: Instant,
     service_name: String,
+    /// Identity of this running agent, generated at startup unless pinned.
+    /// Present on every health payload and every heartbeat so that a fleet
+    /// sharing one topic can be told apart.
+    instance: InstanceId,
     /// Number of agent runs completed, surfaced on the health endpoints so an
     /// operator can tell a wedged agent from a merely idle one.
     runs_completed: AtomicU64,
@@ -34,15 +52,27 @@ pub struct HealthState {
 }
 
 impl HealthState {
+    /// Build with a generated instance id.
     pub fn new(service_name: impl Into<String>) -> Arc<Self> {
+        let service_name = service_name.into();
+        let instance = InstanceId::generate(&service_name);
+        Self::with_instance(service_name, instance)
+    }
+
+    pub fn with_instance(service_name: impl Into<String>, instance: InstanceId) -> Arc<Self> {
         Arc::new(Self {
             ready: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             started: Instant::now(),
             service_name: service_name.into(),
+            instance,
             runs_completed: AtomicU64::new(0),
             runs_failed: AtomicU64::new(0),
         })
+    }
+
+    pub fn instance(&self) -> &InstanceId {
+        &self.instance
     }
 
     /// Mark the agent as able to accept work.
@@ -84,9 +114,10 @@ impl HealthState {
         self.started.elapsed()
     }
 
-    fn snapshot(&self) -> serde_json::Value {
+    pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "service": self.service_name,
+            "instance": self.instance,
             "uptime_secs": self.uptime().as_secs(),
             "ready": self.is_ready(),
             "draining": self.is_draining(),
@@ -111,12 +142,43 @@ async fn readyz(State(state): State<Arc<HealthState>>) -> impl IntoResponse {
     (code, Json(state.snapshot()))
 }
 
+/// Router state for the detailed status endpoint.
+type StatusState = (Arc<HealthState>, Option<Arc<dyn StatusSource>>);
+
+/// Detailed status: workers, models, team. Served next to the probes because
+/// this is the page an operator opens when a probe is red.
+async fn status(State((health, source)): State<StatusState>) -> impl IntoResponse {
+    let mut body = health.snapshot();
+    if let Some(source) = source
+        && let (Some(body), Some(detail)) =
+            (body.as_object_mut(), source.status().await.as_object())
+    {
+        for (key, value) in detail {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    (StatusCode::OK, Json(body))
+}
+
 /// Build the health router.
 pub fn router(state: Arc<HealthState>) -> Router {
+    router_with_status(state, None)
+}
+
+/// Build the health router with a detailed status endpoint.
+pub fn router_with_status(
+    state: Arc<HealthState>,
+    source: Option<Arc<dyn StatusSource>>,
+) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .with_state(state)
+        .with_state(Arc::clone(&state))
+        .merge(
+            Router::new()
+                .route("/status", get(status))
+                .with_state((state, source)),
+        )
 }
 
 /// Run the health server until `shutdown` is cancelled.
@@ -125,13 +187,23 @@ pub async fn serve(
     state: Arc<HealthState>,
     shutdown: CancellationToken,
 ) -> crate::Result<()> {
+    serve_with_status(bind, state, None, shutdown).await
+}
+
+/// Run the health server, including `/status`, until `shutdown` is cancelled.
+pub async fn serve_with_status(
+    bind: &str,
+    state: Arc<HealthState>,
+    source: Option<Arc<dyn StatusSource>>,
+    shutdown: CancellationToken,
+) -> crate::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await.map_err(|e| {
         crate::MinionError::Config(format!("cannot bind health server to {bind}: {e}"))
     })?;
 
     info!(bind, "health server listening");
 
-    axum::serve(listener, router(state))
+    axum::serve(listener, router_with_status(state, source))
         .with_graceful_shutdown(async move { shutdown.cancelled().await })
         .await
         .map_err(|e| crate::MinionError::Config(format!("health server failed: {e}")))
@@ -148,6 +220,17 @@ pub async fn heartbeat(
     publisher: Option<(Arc<dyn crate::tools::kafka::EventPublisher>, String)>,
     shutdown: CancellationToken,
 ) {
+    heartbeat_with_status(state, period, publisher, None, shutdown).await
+}
+
+/// Heartbeat carrying per-worker detail.
+pub async fn heartbeat_with_status(
+    state: Arc<HealthState>,
+    period: Duration,
+    publisher: Option<(Arc<dyn crate::tools::kafka::EventPublisher>, String)>,
+    source: Option<Arc<dyn StatusSource>>,
+    shutdown: CancellationToken,
+) {
     let mut ticker = tokio::time::interval(period);
     // If the process stalls, fire once on recovery rather than replaying every
     // missed tick in a burst.
@@ -159,7 +242,18 @@ pub async fn heartbeat(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let snapshot = state.snapshot();
+                let mut snapshot = state.snapshot();
+                // Worker detail rides along on the heartbeat so a fleet's state
+                // is visible from the data plane, not only by scraping each
+                // instance's HTTP port.
+                if let Some(source) = &source
+                    && let (Some(body), Some(detail)) =
+                        (snapshot.as_object_mut(), source.status().await.as_object())
+                {
+                    for (key, value) in detail {
+                        body.insert(key.clone(), value.clone());
+                    }
+                }
                 info!(target: "heartbeat", heartbeat = %snapshot, "alive");
 
                 if let Some((publisher, topic)) = &publisher
@@ -272,6 +366,83 @@ mod tests {
         let (_, body) = get_path(state, "/healthz").await;
         assert_eq!(body["runs_completed"], 2);
         assert_eq!(body["runs_failed"], 1);
+    }
+
+    #[tokio::test]
+    async fn every_health_payload_identifies_the_instance() {
+        // Several agents behind one topic are indistinguishable without this.
+        let instance = InstanceId::pinned("minion-abc123");
+        let state = HealthState::with_instance("minion", instance);
+
+        let (_, body) = get_path(state, "/healthz").await;
+        assert_eq!(body["instance"], "minion-abc123");
+    }
+
+    #[tokio::test]
+    async fn an_instance_id_is_generated_when_not_pinned() {
+        let state = HealthState::new("minion");
+        let (_, body) = get_path(state, "/healthz").await;
+        let instance = body["instance"].as_str().expect("present");
+        assert!(instance.starts_with("minion-"), "{instance}");
+    }
+
+    struct StubStatus;
+
+    #[async_trait]
+    impl StatusSource for StubStatus {
+        async fn status(&self) -> serde_json::Value {
+            serde_json::json!({"workers": [{"name": "alpha", "state": "idle"}]})
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_endpoint_merges_detail_into_the_health_payload() {
+        let state = HealthState::with_instance("minion", InstanceId::pinned("minion-xyz"));
+        let router = router_with_status(state, Some(Arc::new(StubStatus)));
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body["instance"], "minion-xyz", "identity stays");
+        assert_eq!(body["workers"][0]["name"], "alpha", "detail is merged");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_heartbeat_carries_identity_and_worker_detail() {
+        use crate::tools::kafka::testing::RecordingPublisher;
+
+        let state = HealthState::with_instance("minion", InstanceId::pinned("minion-hb1"));
+        let publisher = Arc::new(RecordingPublisher::default());
+        let shutdown = CancellationToken::new();
+
+        let handle = tokio::spawn(heartbeat_with_status(
+            state,
+            Duration::from_secs(30),
+            Some((publisher.clone(), "monitor".to_string())),
+            Some(Arc::new(StubStatus)),
+            shutdown.clone(),
+        ));
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        shutdown.cancel();
+        handle.await.expect("exits cleanly");
+
+        let sent = publisher.sent.lock().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&sent[0].2).unwrap();
+        assert_eq!(payload["instance"], "minion-hb1");
+        assert_eq!(payload["workers"][0]["state"], "idle");
     }
 
     #[tokio::test]

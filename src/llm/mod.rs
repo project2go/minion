@@ -6,6 +6,8 @@ pub mod engine;
 #[path = "loop.rs"]
 pub mod r#loop;
 pub mod models;
+pub mod resilient;
 
 pub use engine::{Brain, BrainRequest};
 pub use r#loop::{AgentRun, ReactLoop, RunOutcome};
+pub use resilient::{CircuitBreaker, ResilientBrain};
