@@ -483,6 +483,11 @@ mod tests {
             "m",
             "the answer is 42",
         )));
+        // The console page opens `GET /console/events` before it renders, so a
+        // live subscriber is what the interactive path actually looks like.
+        // F3 makes that subscriber the thing that buys the payloads.
+        let _watching = state.trace.subscribe();
+
         let (_, body) = post_execute(state.clone(), serde_json::json!({"prompt": "ask"})).await;
         assert_eq!(body["ok"], true);
 
@@ -503,6 +508,35 @@ mod tests {
         assert!(
             raw.contains("the answer is 42"),
             "the completion is visible"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_log_endpoint_keeps_the_shape_of_an_unwatched_run() {
+        // The documented consequence of F3, pinned so it is a decision rather
+        // than a surprise: a run nobody streamed is replayed with its summaries
+        // and without its bodies. `observability.trace_detail_always = true`
+        // buys the bodies back, at the CPU cost the finding measured.
+        let (state, _workers) = AppState::started(Arc::new(ScriptedBrain::always_text(
+            "m",
+            "the answer is 42",
+        )));
+        post_execute(state.clone(), serde_json::json!({"prompt": "ask"})).await;
+
+        let (status, raw) = get(state, "/console/log").await;
+        assert_eq!(status, StatusCode::OK);
+        let log: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+        let events = log["events"].as_array().expect("events array");
+        assert!(
+            !events.is_empty(),
+            "an operator must still see that the run happened, and its shape"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.get("detail").is_none_or(|d| d.is_null())),
+            "no payload should have been rendered for an audience of nobody"
         );
     }
 

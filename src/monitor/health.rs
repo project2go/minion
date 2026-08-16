@@ -217,7 +217,7 @@ pub async fn serve_with_status(
 pub async fn heartbeat(
     state: Arc<HealthState>,
     period: Duration,
-    publisher: Option<(Arc<dyn crate::tools::kafka::EventPublisher>, String)>,
+    publisher: Option<(Arc<dyn crate::tools::publisher::EventPublisher>, String)>,
     shutdown: CancellationToken,
 ) {
     heartbeat_with_status(state, period, publisher, None, shutdown).await
@@ -227,7 +227,7 @@ pub async fn heartbeat(
 pub async fn heartbeat_with_status(
     state: Arc<HealthState>,
     period: Duration,
-    publisher: Option<(Arc<dyn crate::tools::kafka::EventPublisher>, String)>,
+    publisher: Option<(Arc<dyn crate::tools::publisher::EventPublisher>, String)>,
     source: Option<Arc<dyn StatusSource>>,
     shutdown: CancellationToken,
 ) {
@@ -419,7 +419,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_heartbeat_carries_identity_and_worker_detail() {
-        use crate::tools::kafka::testing::RecordingPublisher;
+        use crate::tools::publisher::testing::RecordingPublisher;
 
         let state = HealthState::with_instance("minion", InstanceId::pinned("minion-hb1"));
         let publisher = Arc::new(RecordingPublisher::default());
@@ -454,7 +454,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn heartbeat_publishes_on_each_period_and_stops_on_shutdown() {
-        use crate::tools::kafka::testing::RecordingPublisher;
+        use crate::tools::publisher::testing::RecordingPublisher;
 
         let state = HealthState::new("minion");
         let publisher = Arc::new(RecordingPublisher::default());
@@ -495,7 +495,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn heartbeat_survives_a_failing_publisher() {
         // A broken monitoring topic must not kill the agent.
-        use crate::tools::kafka::testing::RecordingPublisher;
+        use crate::tools::publisher::testing::RecordingPublisher;
 
         let state = HealthState::new("minion");
         let publisher = Arc::new(RecordingPublisher::failing());

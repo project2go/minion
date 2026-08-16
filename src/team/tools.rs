@@ -51,7 +51,8 @@ impl PortableTool for RosterTool {
     type Error = TeamToolError;
 
     fn description(&self) -> String {
-        "List the other agents on your team, with their role, purpose, and skills. \
+        "List the other agents on your team, with their role, purpose, and the skills \
+         they can draw on. \
          Call this before messaging or delegating so you address someone who exists."
             .into()
     }

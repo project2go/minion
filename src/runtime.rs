@@ -26,11 +26,13 @@ use crate::llm::models::ModelRegistry;
 use crate::monitor::HealthState;
 use crate::monitor::health::StatusSource;
 use crate::monitor::trace::TraceBus;
+use crate::skills::SkillLibrary;
+use crate::skills::tool::SkillTool;
 use crate::team::tools::{DelegateTool, InboxTool, RosterTool, SendTool};
 use crate::team::{TaskSink, Team};
 use crate::tools::file::FileTool;
 use crate::tools::http::HttpTool;
-use crate::tools::kafka::{EventPublisher, KafkaTool, RdKafkaPublisher};
+use crate::tools::publisher::{EventPublisher, NullPublisher, StdoutPublisher};
 use crate::tools::mcp;
 use crate::tools::policy::ToolPolicy;
 use crate::tools::registry::ToolRegistry;
@@ -52,8 +54,15 @@ pub struct AppState {
     /// Live run trace, fanned out to the debug console. Disabled deployments
     /// still get a bus -- one that drops everything -- so no call site branches.
     pub trace: Arc<TraceBus>,
-    /// Shared producer, used by both the Kafka trigger and the publish tool.
-    pub publisher: Option<Arc<dyn EventPublisher>>,
+    /// Where a finished run's envelope goes.
+    ///
+    /// **Not an `Option` (F21).** It used to be, and "no publisher" meant the
+    /// cron trigger's result and the heartbeat were logged as prose and
+    /// dropped -- invisible while the development stack always happened to
+    /// supply a broker. A sink that always exists makes that a compile-time
+    /// guarantee rather than a deployment convention; choosing *not* to emit is
+    /// `observability.sink = "none"`, which is a stated decision with a name.
+    pub publisher: Arc<dyn EventPublisher>,
     /// Cancelled on SIGINT/SIGTERM; every long-running task selects on it.
     pub shutdown: CancellationToken,
     /// Live MCP sessions. Held only to keep the child processes/sessions
@@ -78,10 +87,24 @@ impl AppState {
         let health = HealthState::with_instance(&config.service_name, instance.clone());
         let shutdown = CancellationToken::new();
         let trace = if config.observability.console_enabled {
-            TraceBus::new(config.observability.trace_buffer)
+            let bus = TraceBus::with_detail_limit(
+                config.observability.trace_buffer,
+                config.observability.trace_detail_bytes,
+            );
+            if config.observability.trace_detail_always {
+                bus.retaining_detail_without_subscribers()
+            } else {
+                bus
+            }
         } else {
             TraceBus::disabled()
         };
+
+        // --- the one HTTP client -------------------------------------------
+        // Built before anything that talks to the network, and handed to all of
+        // it. F5: one rustls config, one parsed root store, one connection pool
+        // -- instead of one per model plus one per HTTP MCP server.
+        let http = crate::llm::models::shared_http_client(config.resilience.llm_timeout_secs);
 
         let mut registry = ToolRegistry::new();
 
@@ -110,7 +133,15 @@ impl AppState {
 
         // --- sql ----------------------------------------------------------
         if !config.tools.database_url.trim().is_empty() {
-            match SqlTool::connect(&config.tools.database_url, config.tools.sql_max_rows).await {
+            // F9: no `.await` and no round trip. The pool connects on first
+            // query, so a database that is slow or briefly down no longer holds
+            // up startup or fails a rolling restart.
+            match SqlTool::connect(
+                &config.tools.database_url,
+                config.tools.sql_max_rows,
+                config.tools.database_max_connections,
+                config.tools.database_idle_timeout_secs,
+            ) {
                 Ok(tool) => {
                     registry.register(tool);
                 }
@@ -118,34 +149,31 @@ impl AppState {
             }
         }
 
-        // --- kafka --------------------------------------------------------
-        // One producer serves the publish tool, the result publisher, and the
-        // heartbeat.
-        let publisher: Option<Arc<dyn EventPublisher>> =
-            if config.kafka.enabled || config.kafka.publish_heartbeat {
-                match RdKafkaPublisher::new(&config.kafka) {
-                    Ok(producer) => Some(Arc::new(producer)),
-                    Err(error) => {
-                        warn!(%error, "kafka producer unavailable");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-        if let Some(publisher) = &publisher {
-            registry.register(KafkaTool::new(Arc::clone(publisher), Vec::new()));
-        }
+        // --- event sink ---------------------------------------------------
+        // Where a finished run's envelope goes. One publisher serves the Kafka
+        // trigger's result path, the cron trigger's, the heartbeat, and (when
+        // the connector is compiled in) the model-facing publish tool.
+        //
+        // F21: this used to be Kafka or nothing, and "nothing" meant a
+        // cron-triggered agent's results were logged as prose and discarded.
+        // The default is now a sink that always exists.
+        let publisher = Self::build_publisher(&config, &mut registry);
+        info!(sink = publisher.describe(), "event sink selected");
 
         // --- mcp ----------------------------------------------------------
-        let mcp_peers = mcp::register_all(&mut registry, &config.tools.mcp_servers).await;
+        let mcp_peers = mcp::register_all(&mut registry, &config.tools.mcp_servers, &http).await;
 
         info!(tools = ?registry.all_names(), "tool registry assembled");
 
         // --- models -------------------------------------------------------
-        let models = Arc::new(ModelRegistry::build(&config)?);
+        let models = Arc::new(ModelRegistry::build(&config, &http)?);
         info!(models = ?models.names(), "model catalogue assembled");
+
+        // --- skills -------------------------------------------------------
+        // Parsed once for the process; each worker gets an `Arc` of its own
+        // subset, so twenty skills across eight workers is one parse and eight
+        // small maps.
+        let skills = Arc::new(SkillLibrary::load(&config.skills));
 
         // --- team ---------------------------------------------------------
         let team = config.team.enabled.then(|| Team::new(&config.team));
@@ -169,6 +197,7 @@ impl AppState {
                 &shared_tools,
                 &global_policy,
                 &models,
+                &skills,
                 team.as_ref(),
                 &health,
                 &permits,
@@ -200,6 +229,84 @@ impl AppState {
             },
             workers,
         ))
+    }
+
+    /// What can be said about the `sql_query` pool without issuing a query.
+    ///
+    /// `connect_lazy` (F9) means "configured" and "reachable" are different
+    /// questions, and `/status` should not conflate them: `connected` is false
+    /// until the first query establishes a connection, which is normal rather
+    /// than a fault.
+    fn database_status(&self) -> serde_json::Value {
+        let configured = !self.config.tools.database_url.trim().is_empty();
+        if !configured {
+            // Not a degraded state: an agent with no database is a supported
+            // deployment, and `sql_query` is simply not registered.
+            return serde_json::json!({"configured": false});
+        }
+        serde_json::json!({
+            "configured": true,
+            "max_connections": self.config.tools.database_max_connections,
+            "idle_timeout_secs": self.config.tools.database_idle_timeout_secs,
+            // Whether `sql_query` was actually built is visible per worker in
+            // the `workers` array above, which is where tool scope belongs --
+            // one worker may be denied it while another has it.
+        })
+    }
+
+    /// Choose the sink a run envelope is published to.
+    ///
+    /// The selection is deliberately explicit rather than inferred: an operator
+    /// reading `observability.sink` should be able to answer "where do my results
+    /// go" without knowing whether a broker happened to be reachable at boot.
+    ///
+    /// `EventSink::Kafka` on a binary built without `--features kafka` is a
+    /// configuration error rather than a silent downgrade -- believing a consumer
+    /// is receiving results when it is not is the failure this whole seam exists
+    /// to prevent.
+    fn build_publisher(config: &Config, registry: &mut ToolRegistry) -> Arc<dyn EventPublisher> {
+        use crate::config::EventSink;
+
+        match config.observability.sink {
+            EventSink::None => Arc::new(NullPublisher),
+            EventSink::Stdout => Arc::new(StdoutPublisher),
+            EventSink::Kafka => {
+                #[cfg(feature = "kafka")]
+                {
+                    match crate::tools::kafka::RdKafkaPublisher::new(&config.kafka) {
+                        Ok(producer) => {
+                            let publisher: Arc<dyn EventPublisher> = Arc::new(producer);
+                            // The model-facing tool is registered only when a real
+                            // broker is behind it. Backing `kafka_publish` with the
+                            // stdout sink would tell the agent it can publish to a
+                            // topic while it writes to a log.
+                            registry.register(crate::tools::kafka::KafkaTool::new(
+                                Arc::clone(&publisher),
+                                config.kafka.tool_allowed_topics.clone(),
+                            ));
+                            publisher
+                        }
+                        Err(error) => {
+                            // Degrade to a sink that exists rather than to none:
+                            // the run still happened and its envelope is still
+                            // worth emitting somewhere a pipeline can read it.
+                            warn!(%error, "kafka producer unavailable; falling back to the stdout sink");
+                            Arc::new(StdoutPublisher)
+                        }
+                    }
+                }
+                #[cfg(not(feature = "kafka"))]
+                {
+                    let _ = registry;
+                    warn!(
+                        "observability.sink = \"kafka\" but this binary was built without \
+                         `--features kafka`; falling back to the stdout sink. Rebuild with the \
+                         feature, or set the sink explicitly."
+                    );
+                    Arc::new(StdoutPublisher)
+                }
+            }
+        }
     }
 
     /// Spawn every worker's main loop.
@@ -238,12 +345,25 @@ impl StatusSource for AppState {
             "workers": self.pool.statuses().await,
             "models": self.models.describe(),
             "team": self.team.as_ref().map(|team| team.describe()),
+            // Where run envelopes go. Worth reporting because the answer used
+            // to be "a broker, or nowhere" and the second half was silent
+            // (F21) -- an operator should be able to see which it is.
+            "sink": self.publisher.describe(),
             "limits": {
+                // Replicas, not this number, are the ceiling on in-flight runs
+                // -- a worker executes one task at a time. Both are reported so
+                // a contradiction between them is visible from `/status` rather
+                // than only in a startup warning (F16).
                 "max_concurrent_runs": self.config.runtime.max_concurrent_runs,
+                "worker_replicas": self.pool.names().len(),
                 "queue_capacity": self.config.runtime.queue_capacity,
                 "max_history_messages": self.config.runtime.max_history_messages,
                 "max_tool_result_bytes": self.config.runtime.max_tool_result_bytes,
             },
+            // F9 moved the database connection from startup to first query, so
+            // its failure moved too. Reporting pool state is what keeps a
+            // deferred failure from being an invisible one.
+            "database": self.database_status(),
         })
     }
 }
@@ -257,6 +377,7 @@ async fn build_worker(
     shared_tools: &Arc<ToolRegistry>,
     global_policy: &ToolPolicy,
     models: &Arc<ModelRegistry>,
+    skills: &Arc<SkillLibrary>,
     team: Option<&Arc<Team>>,
     health: &Arc<HealthState>,
     permits: &Arc<Semaphore>,
@@ -264,7 +385,7 @@ async fn build_worker(
 ) -> Result<(Worker, Arc<WorkerHandle>)> {
     let id = instance.child(&worker_config.name);
 
-    // --- skill set ---------------------------------------------------------
+    // --- tool policy -------------------------------------------------------
     // Narrowing only: `for_worker` intersects allowlists and unions denylists,
     // so no worker definition can widen what the process permits.
     let policy = global_policy.for_worker(worker_config);
@@ -287,16 +408,46 @@ async fn build_worker(
         ));
     }
 
+    // --- skills ------------------------------------------------------------
+    // An empty selection means the whole library; a named one narrows it, and
+    // a name that matches nothing is a configuration mistake the operator has
+    // to see. It is not fatal: an agent that loses one procedure to a typo
+    // should still start, with the other nine.
+    //
+    // A policy that denies the tool means no skills at all, rather than a
+    // catalogue the worker cannot act on and a roster entry promising
+    // procedures it cannot load.
+    let (worker_skills, unknown) = if tools.policy().permits(crate::skills::SKILL_TOOL_NAME) {
+        skills.subset(&worker_config.skills)
+    } else {
+        (SkillLibrary::default(), Vec::new())
+    };
+    if !unknown.is_empty() {
+        warn!(
+            worker = %worker_config.name,
+            ?unknown,
+            available = ?skills.names(),
+            "worker names skills that do not exist; they will not be loadable"
+        );
+    }
+    let worker_skills = Arc::new(worker_skills);
+
     let spec = WorkerSpec {
         id: id.clone(),
         name: worker_config.name.clone(),
         role: worker_config.role.clone(),
         description: worker_config.description.clone(),
-        skills: worker_config.skills.clone(),
+        // What the roster advertises is what the worker can actually load, so
+        // a teammate delegating on the strength of a skill is not misled.
+        skills: worker_skills.names(),
         queue_capacity: config.runtime.queue_capacity,
         stall_timeout: config.resilience.stall_timeout(),
         accepts_external: worker_config.accepts_external,
     };
+
+    if !worker_skills.is_empty() {
+        tools.register(SkillTool::new(Arc::clone(&worker_skills)).for_worker(&worker_config.name));
+    }
 
     // --- team tools --------------------------------------------------------
     // Bound to this worker's identity, so a worker cannot send mail as a
@@ -323,8 +474,13 @@ async fn build_worker(
     if team.is_some() {
         preamble.push_str(&team_briefing(worker_config));
     }
+    // Appended, never substituted: the catalogue is a fact about what this
+    // worker can do, and an operator who writes their own system prompt should
+    // not silently lose the skills they configured. Only the catalogue goes in
+    // -- the instructions arrive through the tool, when they are relevant.
+    preamble.push_str(&worker_skills.catalog());
 
-    let agent = ReactLoop::new(
+    let mut agent = ReactLoop::new(
         brain,
         Arc::new(tools),
         worker_config.max_turns.unwrap_or(config.llm.max_turns),
@@ -338,6 +494,12 @@ async fn build_worker(
     .with_tool_timeout(config.resilience.tool_timeout())
     .with_run_timeout(config.resilience.run_timeout())
     .with_trace(Arc::clone(trace), &worker_config.name);
+
+    // `/<name>` resolves against this worker's own subset, so the syntax can
+    // never reach a procedure the worker was not scoped to.
+    if config.skills.slash_commands {
+        agent = agent.with_skills(Arc::clone(&worker_skills));
+    }
 
     let (worker, handle) = Worker::new(spec.clone(), agent, Arc::clone(health));
     let mut worker = worker.with_concurrency(Arc::clone(permits));
@@ -399,7 +561,8 @@ impl AppState {
         let mut models_config = Config::default();
         models_config.llm.api_key = "sk-test".into();
         let models = Arc::new(
-            ModelRegistry::build(&models_config).expect("the default catalogue must build"),
+            ModelRegistry::build(&models_config, &crate::llm::models::shared_http_client(30))
+                .expect("the default catalogue must build"),
         );
 
         (
@@ -411,7 +574,7 @@ impl AppState {
                 pool: Arc::new(WorkerPool::new(vec![handle])),
                 team: None,
                 trace,
-                publisher: None,
+                publisher: Arc::new(NullPublisher),
                 shutdown: CancellationToken::new(),
                 _mcp_peers: Arc::new(Vec::new()),
             },
@@ -425,7 +588,7 @@ impl AppState {
         publisher: Arc<dyn EventPublisher>,
     ) -> (Self, Vec<Worker>) {
         let (mut state, workers) = Self::for_test(brain);
-        state.publisher = Some(publisher);
+        state.publisher = publisher;
         (state, workers)
     }
 
@@ -487,8 +650,42 @@ mod tests {
 
     /// A configuration with two differently scoped workers, of the shape an
     /// operator would actually write.
+    /// Write a skill file of the shape an operator would author.
+    fn write_skill(dir: &std::path::Path, name: &str, description: &str, body: &str) {
+        std::fs::create_dir_all(dir).expect("skills dir");
+        std::fs::write(
+            dir.join(format!("{name}.md")),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"),
+        )
+        .expect("write skill");
+    }
+
+    fn skills_dir(root: &std::path::Path) -> std::path::PathBuf {
+        let dir = root.join("skills");
+        write_skill(
+            &dir,
+            "search",
+            "Use when a question needs sources from the open web.",
+            "Cross-check every claim against a second source.",
+        );
+        write_skill(
+            &dir,
+            "summarize",
+            "Use when a long document must become a short one.",
+            "Lead with the decision, then the evidence.",
+        );
+        write_skill(
+            &dir,
+            "publish",
+            "Use when a finished draft goes out.",
+            "Never publish without a named reviewer.",
+        );
+        dir
+    }
+
     fn two_worker_config(root: &std::path::Path) -> Config {
         let mut config = Config::default();
+        config.skills.dirs = vec![skills_dir(root).to_string_lossy().into_owned()];
         config.llm.api_key = "sk-test".into();
         config.service_name = "minion".into();
         config.team.enabled = true;
@@ -780,8 +977,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_default_configuration_still_produces_exactly_one_worker() {
-        // Backwards compatibility: a config written before workers existed.
+    async fn a_default_configuration_produces_one_worker_per_permitted_run() {
+        // F16. This used to assert exactly one worker, which is what made
+        // `max_concurrent_runs = 4` a number that did nothing: a worker runs
+        // one task at a time, so four permits against one worker is one.
         let mut config = Config::default();
         config.llm.api_key = "sk-test".into();
         config.tools.file_root = tempfile::tempdir()
@@ -790,12 +989,45 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
+        let expected = config.runtime.max_concurrent_runs;
         let (state, workers) = AppState::build(config).await.expect("builds");
 
+        assert_eq!(
+            workers.len(),
+            expected,
+            "the implicit worker is replicated up to the concurrency cap, or the cap is inert"
+        );
+        assert_eq!(
+            state.pool.names(),
+            vec!["minion-1", "minion-2", "minion-3", "minion-4"],
+            "replicas are distinctly named so routing and dashboards stay unambiguous"
+        );
+        assert!(state.team.is_none());
+        assert!(
+            workers
+                .iter()
+                .all(|worker| worker.agent().model_name() == "gpt-5.2"),
+            "replicas differ only by id"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_permitted_run_still_produces_exactly_one_worker() {
+        // Backwards compatibility for a deliberately serial deployment: the
+        // bare name survives, so routing keys and dashboards do not gain a
+        // `-1` nobody wrote.
+        let mut config = Config::default();
+        config.llm.api_key = "sk-test".into();
+        config.runtime.max_concurrent_runs = 1;
+        config.tools.file_root = tempfile::tempdir()
+            .expect("tempdir")
+            .path()
+            .to_string_lossy()
+            .into_owned();
+
+        let (state, workers) = AppState::build(config).await.expect("builds");
         assert_eq!(workers.len(), 1);
         assert_eq!(state.pool.names(), vec!["minion"]);
-        assert!(state.team.is_none());
-        assert_eq!(workers[0].agent().model_name(), "gpt-5.2");
     }
 
     #[tokio::test]
@@ -815,5 +1047,198 @@ mod tests {
         assert_eq!(status["limits"]["max_concurrent_runs"], 4);
 
         state.shutdown.cancel();
+    }
+    #[tokio::test]
+    async fn skills_reach_a_worker_as_a_catalogue_plus_a_tool() {
+        // Progressive disclosure: the prompt says which procedures exist and
+        // when they apply; the procedures themselves cost nothing until the
+        // model decides one is relevant and loads it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_state, workers) = AppState::build(two_worker_config(dir.path()))
+            .await
+            .expect("builds");
+
+        let publisher = workers
+            .iter()
+            .find(|w| w.spec().name == "publisher-1")
+            .unwrap();
+
+        assert!(
+            publisher.agent().tools().names().contains(&"skill"),
+            "a worker with skills must be able to load them"
+        );
+
+        let preamble = publisher.agent().preamble();
+        assert!(preamble.contains("publish"), "{preamble}");
+        assert!(
+            preamble.contains("Use when a finished draft goes out."),
+            "the catalogue carries the when-to-use line: {preamble}"
+        );
+        assert!(
+            !preamble.contains("Never publish without a named reviewer."),
+            "instructions are loaded on demand, not baked into the prompt: {preamble}"
+        );
+        assert!(
+            preamble.contains("You research. You never publish.") || preamble.contains("Minion"),
+            "the operator's own prompt survives: {preamble}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_only_sees_the_skills_it_was_scoped_to() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, workers) = AppState::build(two_worker_config(dir.path()))
+            .await
+            .expect("builds");
+
+        let researcher = workers
+            .iter()
+            .find(|w| w.spec().name == "researcher")
+            .unwrap();
+
+        // Declared as `skills = ["search", "summarize"]`.
+        assert_eq!(researcher.spec().skills, vec!["search", "summarize"]);
+        let preamble = researcher.agent().preamble();
+        assert!(preamble.contains("search"), "{preamble}");
+        assert!(
+            !preamble.contains("Use when a finished draft goes out."),
+            "the researcher was never given the publishing procedure: {preamble}"
+        );
+
+        // The roster advertises exactly what the worker can actually load.
+        let team = state.team.as_ref().expect("team is enabled");
+        assert_eq!(
+            team.member("researcher").unwrap().skills,
+            vec!["search", "summarize"]
+        );
+        // An unscoped worker draws on the whole library.
+        assert_eq!(
+            team.member("publisher-1").unwrap().skills,
+            vec!["publish", "search", "summarize"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_scoped_to_a_skill_that_does_not_exist_still_starts() {
+        // A typo in one skill name must not take the agent down: it loses that
+        // procedure, loudly, and keeps the rest.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = two_worker_config(dir.path());
+        config.workers[0].skills = vec!["search".into(), "no-such-skill".into()];
+
+        let (_state, workers) = AppState::build(config).await.expect("builds anyway");
+        let researcher = workers
+            .iter()
+            .find(|w| w.spec().name == "researcher")
+            .unwrap();
+        assert_eq!(researcher.spec().skills, vec!["search"]);
+    }
+
+    #[tokio::test]
+    async fn with_no_skills_the_model_is_never_told_about_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = two_worker_config(dir.path());
+        config.skills.enabled = false;
+
+        let (_state, workers) = AppState::build(config).await.expect("builds");
+        for worker in &workers {
+            assert!(
+                !worker.agent().tools().names().contains(&"skill"),
+                "worker `{}` was offered a tool with nothing behind it",
+                worker.spec().name
+            );
+            assert!(
+                !worker.agent().preamble().contains("## Skills"),
+                "worker `{}` was told about an empty library",
+                worker.spec().name
+            );
+            assert!(worker.spec().skills.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_skill_tool_obeys_tool_policy_like_any_other() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = two_worker_config(dir.path());
+        config.workers[0].deny_tools.push("skill".into());
+
+        let (_state, workers) = AppState::build(config).await.expect("builds");
+        let researcher = workers
+            .iter()
+            .find(|w| w.spec().name == "researcher")
+            .unwrap();
+        assert!(!researcher.agent().tools().names().contains(&"skill"));
+        assert!(
+            !researcher.agent().preamble().contains("## Skills"),
+            "no catalogue for procedures it cannot load"
+        );
+        assert!(
+            researcher.spec().skills.is_empty(),
+            "and no roster entry promising them either"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_resolves_slash_commands_from_its_own_scope_only() {
+        // The scope that governs loading governs typing: `/publish` on the
+        // researcher must not reach a procedure it was never given, or the
+        // command becomes a way around the worker's configuration.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_state, workers) = AppState::build(two_worker_config(dir.path()))
+            .await
+            .expect("builds");
+
+        let researcher = workers
+            .iter()
+            .find(|w| w.spec().name == "researcher")
+            .unwrap();
+        let library = researcher
+            .agent()
+            .skills()
+            .expect("a worker with skills resolves commands");
+
+        let mine = library.expand_invocations("/search the changelog");
+        assert_eq!(mine.invoked, vec!["search"]);
+
+        let theirs = library.expand_invocations("/publish the draft");
+        assert!(theirs.invoked.is_empty(), "{:?}", theirs.invoked);
+        assert_eq!(theirs.unknown, vec!["publish"]);
+    }
+
+    #[tokio::test]
+    async fn slash_commands_can_be_turned_off_without_losing_skills() {
+        // Some deployments take prompts from places where a leading slash is
+        // ordinary text. Turning the syntax off leaves the model's own
+        // selection through the `skill` tool exactly as it was.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = two_worker_config(dir.path());
+        config.skills.slash_commands = false;
+
+        let (_state, workers) = AppState::build(config).await.expect("builds");
+        for worker in &workers {
+            assert!(
+                worker.agent().skills().is_none(),
+                "worker `{}` still resolves commands",
+                worker.spec().name
+            );
+            assert!(
+                worker.agent().tools().names().contains(&"skill"),
+                "the tool is untouched by the syntax switch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_denied_the_skill_tool_cannot_invoke_one_by_name_either() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = two_worker_config(dir.path());
+        config.workers[0].deny_tools.push("skill".into());
+
+        let (_state, workers) = AppState::build(config).await.expect("builds");
+        let researcher = workers
+            .iter()
+            .find(|w| w.spec().name == "researcher")
+            .unwrap();
+        assert!(researcher.agent().skills().is_none());
     }
 }

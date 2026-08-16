@@ -19,6 +19,25 @@
 //! * **Free when unused.** [`TraceBus::disabled`] makes every publish an early
 //!   return, so a deployment that does not want the console pays nothing beyond
 //!   an `Option` check per event.
+//!
+//! That third property was true of the bus and false of its callers, which is
+//! finding F3 in `docs/optimization-plan.md`: the loop computed a pretty-printed
+//! JSON rendering of the *entire* conversation and handed it to `publish`, which
+//! clipped it to 8 KB and discarded the rest -- 15% of all CPU in a run and
+//! 3.6 MB of RSS, in the default configuration, for a console nobody had open.
+//! The cheapness of the bus was bypassed by the eagerness of the caller.
+//!
+//! The fix is [`Detail::lazy`]: payloads arrive as closures, and [`TraceBus`]
+//! invokes them only after [`TraceBus::wants_detail`] has decided the event will
+//! actually carry one. `wants_detail` requires a live subscriber, so a console
+//! that is switched on but not connected costs nothing either.
+//!
+//! **The trade, stated plainly:** events published while nobody was watching are
+//! retained for replay with their summaries but without their bodies. A console
+//! that connects mid-run therefore sees the shape of what has happened and the
+//! full detail of everything from the moment it attached. Paying 3.6 MB and 15%
+//! of every run's CPU on the chance that someone might connect later is the
+//! trade that was actually being made before.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,13 +48,24 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 /// Events retained for replay when a console connects mid-run.
-pub const DEFAULT_BUFFER: usize = 500;
+///
+/// F10: was 500. At the old 8 KB detail ceiling that is a worst case of ~4 MB
+/// of retained text per process, and the A/B in F3 measured **3.6 MB actually
+/// resident** after twenty runs -- for a break-glass debug surface. 100 events
+/// is still several turns of context for a console that connects mid-run, and
+/// `observability.trace_buffer` raises it for anyone who wants more.
+pub const DEFAULT_BUFFER: usize = 100;
 
 /// Ceiling on one event's payload text (prompt, completion, tool result).
 ///
-/// Generous enough to read an argument list or a completion in full, small
-/// enough that a ring of `DEFAULT_BUFFER` events cannot exceed a few MB.
-pub const MAX_DETAIL_BYTES: usize = 8 * 1024;
+/// F10: was 8 KB, which is more than a console renders in one expandable block
+/// and 4x what a reader typically scrolls. The full payload of a tool result is
+/// in the run transcript; this is the *live* view.
+pub const DEFAULT_MAX_DETAIL_BYTES: usize = 2 * 1024;
+
+/// Retained for source compatibility with callers that referenced the constant.
+#[deprecated(note = "use DEFAULT_MAX_DETAIL_BYTES, or TraceBus::max_detail_bytes()")]
+pub const MAX_DETAIL_BYTES: usize = DEFAULT_MAX_DETAIL_BYTES;
 
 /// How many events the broadcast channel holds for a lagging subscriber.
 const CHANNEL_CAPACITY: usize = 1024;
@@ -109,6 +139,52 @@ pub struct TraceEvent {
     pub duration_ms: Option<u64>,
 }
 
+/// An event payload, possibly not computed yet.
+///
+/// The whole point of the type: rendering a conversation to JSON costs real
+/// CPU, and the bus is the only party that knows whether anyone will read it.
+pub enum Detail {
+    /// Text that already exists. Free to hand over.
+    Ready(String),
+    /// Text that will cost something to produce. Invoked only if it is wanted.
+    Lazy(Box<dyn FnOnce() -> String + Send>),
+}
+
+impl Detail {
+    /// Wrap a renderer that should run only when someone is watching.
+    pub fn lazy(render: impl FnOnce() -> String + Send + 'static) -> Self {
+        Self::Lazy(Box::new(render))
+    }
+
+    fn materialize(self) -> String {
+        match self {
+            Self::Ready(text) => text,
+            Self::Lazy(render) => render(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Detail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready(text) => f.debug_tuple("Ready").field(&text.len()).finish(),
+            Self::Lazy(_) => f.write_str("Lazy(..)"),
+        }
+    }
+}
+
+impl From<String> for Detail {
+    fn from(text: String) -> Self {
+        Self::Ready(text)
+    }
+}
+
+impl From<&str> for Detail {
+    fn from(text: &str) -> Self {
+        Self::Ready(text.to_string())
+    }
+}
+
 /// Fan-out point for trace events, plus a replay ring for late subscribers.
 ///
 /// Cloning is by `Arc`; one bus is built at startup and shared by every worker.
@@ -117,6 +193,10 @@ pub struct TraceBus {
     /// Recent events, newest last. Bounded by `capacity`.
     recent: Mutex<VecDeque<Arc<TraceEvent>>>,
     capacity: usize,
+    max_detail_bytes: usize,
+    /// Render payloads even with no live subscriber. See
+    /// `observability.trace_detail_always`.
+    detail_always: bool,
     seq: AtomicU64,
     enabled: bool,
 }
@@ -124,14 +204,48 @@ pub struct TraceBus {
 impl TraceBus {
     /// A live bus retaining `capacity` events for replay.
     pub fn new(capacity: usize) -> Arc<Self> {
+        Self::with_detail_limit(capacity, DEFAULT_MAX_DETAIL_BYTES)
+    }
+
+    /// A live bus with an explicit payload ceiling.
+    ///
+    /// F10 made this configurable rather than a `const`: the right ceiling is a
+    /// deployment question (a laptop console wants 8 KB, a node packing sixty
+    /// instances wants 1 KB), and it was the difference between a ring that
+    /// costs 4 MB and one that costs 200 KB.
+    pub fn with_detail_limit(capacity: usize, max_detail_bytes: usize) -> Arc<Self> {
         let capacity = capacity.max(1);
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         Arc::new(Self {
             tx,
-            recent: Mutex::new(VecDeque::with_capacity(capacity.min(1024))),
+            // Not `with_capacity(capacity)`: the ring fills only if the process
+            // is actually traced, and pre-reserving 100 slots in every worker
+            // of every instance is the kind of default this document exists to
+            // find. `VecDeque` grows geometrically and the cap is enforced on
+            // push regardless.
+            recent: Mutex::new(VecDeque::new()),
             capacity,
+            max_detail_bytes,
+            detail_always: false,
             seq: AtomicU64::new(0),
             enabled: true,
+        })
+    }
+
+    /// Retain payloads for replay even when nobody is streaming.
+    ///
+    /// Restores the pre-F3 behaviour of `GET /console/log` at the pre-F3 cost.
+    /// Builder-shaped rather than another constructor argument because it is
+    /// the rare case, and it should read as an opt-in at the call site.
+    pub fn retaining_detail_without_subscribers(self: Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            tx: self.tx.clone(),
+            recent: Mutex::new(VecDeque::new()),
+            capacity: self.capacity,
+            max_detail_bytes: self.max_detail_bytes,
+            detail_always: true,
+            seq: AtomicU64::new(0),
+            enabled: self.enabled,
         })
     }
 
@@ -145,6 +259,8 @@ impl TraceBus {
             tx,
             recent: Mutex::new(VecDeque::new()),
             capacity: 0,
+            max_detail_bytes: 0,
+            detail_always: false,
             seq: AtomicU64::new(0),
             enabled: false,
         })
@@ -152,6 +268,25 @@ impl TraceBus {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Whether an event's payload is worth computing.
+    ///
+    /// **F3.** Enabled is not the same question as watched. `console_enabled`
+    /// defaults to `true`, so gating on it alone left every deployment
+    /// serializing its whole conversation every turn for a stream with no
+    /// readers. A live subscriber is the only thing that makes a payload worth
+    /// the CPU it costs to render.
+    pub fn wants_detail(&self) -> bool {
+        self.enabled && (self.detail_always || self.tx.receiver_count() > 0)
+    }
+
+    /// Bytes any one payload is clipped to.
+    ///
+    /// Callers that render incrementally should stop at this budget rather than
+    /// build 320 KB to keep 2 KB -- see `render_request` in the ReAct loop.
+    pub fn max_detail_bytes(&self) -> usize {
+        self.max_detail_bytes
     }
 
     /// Stamp, retain, and fan out one event.
@@ -162,6 +297,15 @@ impl TraceBus {
             return None;
         }
 
+        // Decide *before* paying for it. `Detail::Lazy` is never invoked on
+        // this branch, which is the whole of F3.
+        let detail = match draft.detail {
+            Some(detail) if self.wants_detail() => {
+                Some(clip(&detail.materialize(), self.max_detail_bytes))
+            }
+            _ => None,
+        };
+
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let event = Arc::new(TraceEvent {
             seq,
@@ -170,7 +314,7 @@ impl TraceBus {
             run_id: draft.run_id,
             worker: draft.worker,
             summary: clip(&draft.summary, 512),
-            detail: draft.detail.map(|d| clip(&d, MAX_DETAIL_BYTES)),
+            detail,
             turn: draft.turn,
             tool: draft.tool,
             ok: draft.ok,
@@ -232,7 +376,9 @@ pub struct EventDraft {
     pub run_id: String,
     pub worker: String,
     pub summary: String,
-    pub detail: Option<String>,
+    /// The expandable payload. Prefer [`Detail::lazy`] for anything that costs
+    /// more than a `to_string` on an existing value.
+    pub detail: Option<Detail>,
     pub turn: Option<usize>,
     pub tool: Option<String>,
     pub ok: Option<bool>,
@@ -252,6 +398,34 @@ impl RunTrace {
         &self.run_id
     }
 
+    /// Whether a payload is worth building. See [`TraceBus::wants_detail`].
+    ///
+    /// Exposed on the run handle so a call site that must *own* data to render
+    /// it -- the ReAct loop, which would otherwise clone the whole history into
+    /// a closure -- can skip the clone as well as the rendering.
+    pub fn wants_detail(&self) -> bool {
+        self.bus.wants_detail()
+    }
+
+    /// The byte ceiling a payload will be clipped to.
+    pub fn max_detail_bytes(&self) -> usize {
+        self.bus.max_detail_bytes()
+    }
+
+    /// Build a payload only if one will be read.
+    ///
+    /// For text that *already exists* but must be **copied** to become a
+    /// payload -- a tool result, a completion. `Detail::lazy` does not help
+    /// there: the closure would have to own the data, so the copy happens
+    /// either way. The only way to avoid it is to ask first.
+    ///
+    /// Measured: with an 8 KB tool result and no subscriber, copying anyway
+    /// left a traced run at **2.6x** the cost of an untraced one even after the
+    /// request-rendering half of F3 had landed. This is the other half.
+    fn detail_if_wanted(&self, build: impl FnOnce() -> String) -> Option<Detail> {
+        self.bus.wants_detail().then(|| Detail::Ready(build()))
+    }
+
     fn draft(&self, kind: EventKind, summary: String) -> EventDraft {
         EventDraft {
             kind,
@@ -267,9 +441,19 @@ impl RunTrace {
     }
 
     /// The task arrived and the loop is about to think about it.
-    pub fn run_start(&self, model: &str, max_turns: usize, tools: usize, prompt: &str) {
+    ///
+    /// Takes a closure because the caller has to *render* a message to produce
+    /// this, which is real work; see `detail_if_wanted` for the other shape,
+    /// where the text already exists and only the copy is avoidable.
+    pub fn run_start(
+        &self,
+        model: &str,
+        max_turns: usize,
+        tools: usize,
+        prompt: impl FnOnce() -> String + Send + 'static,
+    ) {
         self.bus.publish(EventDraft {
-            detail: Some(prompt.to_string()),
+            detail: Some(Detail::lazy(prompt)),
             ..self.draft(
                 EventKind::RunStart,
                 format!("run started on {model} (budget {max_turns} turns, {tools} tools)"),
@@ -289,10 +473,21 @@ impl RunTrace {
     }
 
     /// What went to the provider.
-    pub fn llm_request(&self, turn: usize, model: &str, messages: usize, body: String) {
+    ///
+    /// `body` is a closure rather than a `String` on purpose: rendering the
+    /// conversation is the single most expensive thing tracing does, and this
+    /// is the call site F3 measured at 15% of a run's CPU. The bus invokes it
+    /// only if someone is listening.
+    pub fn llm_request(
+        &self,
+        turn: usize,
+        model: &str,
+        messages: usize,
+        body: impl FnOnce() -> String + Send + 'static,
+    ) {
         self.bus.publish(EventDraft {
             turn: Some(turn),
-            detail: Some(body),
+            detail: Some(Detail::lazy(body)),
             ..self.draft(
                 EventKind::LlmRequest,
                 format!("-> {model}: {messages} messages"),
@@ -314,7 +509,9 @@ impl RunTrace {
         let detail = if text.trim().is_empty() {
             None
         } else {
-            Some(text.to_string())
+            // The text already exists, so the cost here is the *copy*, not the
+            // rendering -- hence `detail_if_wanted` rather than `Detail::lazy`.
+            self.detail_if_wanted(|| text.to_string())
         };
         self.bus.publish(EventDraft {
             turn: Some(turn),
@@ -329,7 +526,9 @@ impl RunTrace {
         self.bus.publish(EventDraft {
             turn: Some(turn),
             tool: Some(tool.to_string()),
-            detail: Some(pretty(arguments)),
+            // Both halves are conditional: the clone into the closure *and* the
+            // JSON rendering inside it.
+            detail: self.detail_if_wanted(|| pretty(arguments)),
             ..self.draft(EventKind::ToolCall, format!("calling `{tool}`"))
         });
     }
@@ -343,7 +542,7 @@ impl RunTrace {
             tool: Some(tool.to_string()),
             ok: Some(ok),
             duration_ms: Some(elapsed_ms),
-            detail: Some(result.to_string()),
+            detail: self.detail_if_wanted(|| result.to_string()),
             ..self.draft(
                 EventKind::ToolResult,
                 format!("`{tool}` returned {verdict} in {elapsed_ms}ms"),
@@ -358,7 +557,7 @@ impl RunTrace {
             ok: Some(ok),
             turn: Some(turns),
             duration_ms: Some(elapsed_ms),
-            detail: Some(outcome.to_string()),
+            detail: self.detail_if_wanted(|| outcome.to_string()),
             ..self.draft(
                 EventKind::RunEnd,
                 format!("run {verdict} after {turns} turn(s) in {elapsed_ms}ms"),
@@ -420,6 +619,7 @@ mod tests {
     async fn subscribers_see_events_as_they_happen() {
         let bus = bus();
         let mut rx = bus.subscribe();
+        assert!(bus.wants_detail());
         bus.run("run-1", "worker-a").tool_call(
             1,
             "http_request",
@@ -480,7 +680,10 @@ mod tests {
     #[test]
     fn oversized_payloads_are_clipped_not_stored() {
         let bus = bus();
-        let huge = "x".repeat(MAX_DETAIL_BYTES * 2);
+        // A subscriber must exist, or there is no payload to clip -- see
+        // `detail_is_not_rendered_without_subscribers` below.
+        let _rx = bus.subscribe();
+        let huge = "x".repeat(DEFAULT_MAX_DETAIL_BYTES * 2);
         bus.run("run-1", "worker-a")
             .tool_result(1, "file_read", true, 5, &huge);
 
@@ -488,6 +691,88 @@ mod tests {
         let detail = event.detail.as_deref().expect("result attached");
         assert!(detail.len() < huge.len());
         assert!(detail.contains("truncated"));
+    }
+
+    // --- F3: detail is computed only for someone who will read it ----------
+
+    #[test]
+    fn detail_is_not_rendered_without_subscribers() {
+        // The strongest available statement of "it was not computed": a
+        // renderer that would panic. If the closure ran, this test dies.
+        let bus = bus();
+        assert!(!bus.wants_detail(), "nobody has subscribed yet");
+
+        bus.run("run-1", "worker-a").llm_request(1, "model", 40, || {
+            panic!("the request body must not be rendered for an empty audience")
+        });
+
+        let event = bus.replay(0).pop().expect("the event is still recorded");
+        assert_eq!(
+            event.detail, None,
+            "the summary survives; only the expensive payload is skipped"
+        );
+        assert!(
+            event.summary.contains("40 messages"),
+            "an operator reading replay still sees the shape of the run: {}",
+            event.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn console_still_receives_full_request_when_watching() {
+        // The regression guard for the optimization: an actually-connected
+        // console must be no worse off than before F3.
+        let bus = bus();
+        let mut rx = bus.subscribe();
+        assert!(bus.wants_detail(), "a live subscriber wants detail");
+
+        bus.run("run-1", "worker-a")
+            .llm_request(3, "gpt-5.2", 12, || "[system]\nyou are a minion".to_string());
+
+        let event = rx.recv().await.expect("delivered");
+        assert_eq!(
+            event.detail.as_deref(),
+            Some("[system]\nyou are a minion"),
+            "what was actually sent is the one thing a prompt bug is answered by"
+        );
+    }
+
+    #[test]
+    fn a_subscriber_that_disconnects_stops_the_rendering_again() {
+        // The bus must not latch: a console opened once and closed should not
+        // leave every later run paying for a stream nobody reads.
+        let bus = bus();
+        let rx = bus.subscribe();
+        assert!(bus.wants_detail());
+        drop(rx);
+        assert!(!bus.wants_detail(), "the cost goes away with the reader");
+    }
+
+    #[test]
+    fn the_payload_ceiling_is_configurable() {
+        // F10: this was a `const`, so a deployment packing sixty instances per
+        // node had no way to trade console depth for memory.
+        let bus = TraceBus::with_detail_limit(4, 64);
+        let _rx = bus.subscribe();
+        assert_eq!(bus.max_detail_bytes(), 64);
+
+        bus.run("run-1", "worker-a")
+            .tool_result(1, "file_read", true, 5, &"y".repeat(4096));
+        let event = bus.replay(0).pop().expect("retained");
+        let detail = event.detail.as_deref().expect("attached");
+        assert!(
+            detail.len() < 200,
+            "clipped to the configured ceiling, not the default: {} bytes",
+            detail.len()
+        );
+    }
+
+    #[test]
+    fn a_disabled_bus_never_renders_detail_even_with_a_subscriber() {
+        let bus = TraceBus::disabled();
+        let _rx = bus.subscribe();
+        assert!(!bus.wants_detail());
+        bus.run("run-1", "w").llm_request(1, "m", 1, || panic!("must not render"));
     }
 
     #[test]
@@ -501,6 +786,7 @@ mod tests {
     #[test]
     fn a_final_answer_reads_differently_from_a_tool_turn() {
         let bus = bus();
+        let _rx = bus.subscribe();
         let trace = bus.run("run-1", "worker-a");
         trace.llm_response(1, "here you go", &[], 120);
         trace.llm_response(2, "", &["file_read".into()], 90);

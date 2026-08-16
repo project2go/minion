@@ -138,7 +138,7 @@ impl ToolRegistry {
     /// A view of the same tools under a narrower policy.
     ///
     /// The tools themselves are shared (`Arc`), so giving eight workers eight
-    /// different skill sets costs eight small maps -- not eight HTTP clients,
+    /// different toolbelts costs eight small maps -- not eight HTTP clients,
     /// eight connection pools, and eight MCP child processes.
     pub fn with_policy(&self, policy: ToolPolicy) -> Self {
         let definitions = self
@@ -207,7 +207,7 @@ impl ToolRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::*;
 
@@ -426,7 +426,7 @@ mod tests {
 
     #[tokio::test]
     async fn narrowing_shares_the_underlying_tools() {
-        // Eight workers with eight skill sets must not mean eight HTTP clients.
+        // Eight workers with eight toolbelts must not mean eight HTTP clients.
         let tool = Arc::new(EchoTool::new("probe"));
         let mut registry = ToolRegistry::new();
         registry.register_dyn(tool.clone());

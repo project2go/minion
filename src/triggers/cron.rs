@@ -50,14 +50,17 @@ pub async fn run_once(state: &AppState) -> RunOutcome {
 
     // Publish scheduled results too, so a cron-only deployment is still
     // observable from the data plane.
-    if let Some(publisher) = &state.publisher {
-        let body = serde_json::to_string(&outcome).unwrap_or_default();
-        if let Err(error) = publisher
-            .publish(&state.config.kafka.output_topic, None, &body)
-            .await
-        {
-            error!(%error, "failed to publish scheduled result");
-        }
+    //
+    // F21: this used to be conditional on a Kafka producer existing, which
+    // meant a cron-only deployment without a broker produced work whose only
+    // record was the log line above. The sink always exists now.
+    let body = serde_json::to_string(&outcome).unwrap_or_default();
+    if let Err(error) = state
+        .publisher
+        .publish(&state.config.kafka.output_topic, None, &body)
+        .await
+    {
+        error!(%error, "failed to publish scheduled result");
     }
 
     outcome
@@ -114,7 +117,7 @@ pub type SharedState = Arc<AppState>;
 mod tests {
     use super::*;
     use crate::llm::engine::testing::ScriptedBrain;
-    use crate::tools::kafka::testing::RecordingPublisher;
+    use crate::tools::publisher::testing::RecordingPublisher;
 
     #[test]
     fn five_field_crontab_syntax_is_upgraded() {
@@ -190,6 +193,59 @@ mod tests {
         let outcome = run_once(&state).await;
         assert!(!outcome.ok);
         assert_eq!(state.health.snapshot_runs(), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_cron_result_reaches_a_sink_without_kafka() {
+        // **F21, and the test that failed before this fix existed.** A cron
+        // trigger with no broker used to log its result and drop it: the run
+        // happened, the envelope was built, and the only record was prose.
+        // Making Kafka opt-in (F19) would have made that the *default*
+        // behaviour -- trading a footprint problem for a correctness one.
+        //
+        // `StdoutPublisher` is what a default build gets, but this asserts the
+        // shape rather than stdout itself: some sink exists, and the envelope
+        // reaches it.
+        let sink = Arc::new(RecordingPublisher::default());
+        let (state, _workers) = AppState::started_with_publisher(
+            Arc::new(ScriptedBrain::always_text("m", "swept 12 stale rows")),
+            sink.clone(),
+        );
+
+        let outcome = run_once(&state).await;
+        assert!(outcome.ok);
+
+        let sent = sink.sent.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "a scheduled run's result must be machine-readable somewhere"
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_str(&sent[0].2).expect("the envelope is JSON");
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["output"], "swept 12 stale rows");
+    }
+
+    #[tokio::test]
+    async fn the_stdout_sink_emits_one_json_line_per_run() {
+        // The distinction is not pedantry: a pretty-printed envelope
+        // interleaved with concurrent workers' output is not parseable by any
+        // log shipper. Same reasoning as F3's `to_string` vs `to_string_pretty`.
+        let sink = Arc::new(RecordingPublisher::default());
+        let (state, _workers) = AppState::started_with_publisher(
+            Arc::new(ScriptedBrain::always_text("m", "done")),
+            sink.clone(),
+        );
+
+        run_once(&state).await;
+
+        let sent = sink.sent.lock().unwrap();
+        assert!(
+            !sent[0].2.contains('\n'),
+            "the envelope must be one line: {}",
+            sent[0].2
+        );
     }
 
     #[tokio::test]

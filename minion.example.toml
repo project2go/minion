@@ -50,9 +50,9 @@ description = "On-prem summarizer. Cheap, no data egress."
 # ---------------------------------------------------------------------------
 # Workers
 #
-# The unit of isolation. Each has its own identity, filesystem scope, skill
-# set, model routing, and system prompt -- which is what makes several of them
-# in one container a team rather than N copies of one agent.
+# The unit of isolation. Each has its own identity, filesystem scope, tool
+# policy, skill scope, model routing, and system prompt -- which is what makes
+# several of them in one container a team rather than N copies of one agent.
 # ---------------------------------------------------------------------------
 
 [[workers]]
@@ -71,7 +71,7 @@ name = "researcher"
 role = "researcher"
 replicas = 2                 # two copies, addressed together as `role:researcher`
 description = "Gathers and summarizes source material."
-skills = ["search", "summarize"]
+skills = ["incident-triage", "data-report"]   # from the library below; omit for all
 model_role = "summary"
 file_root = "./workspace/research"
 deny_tools = ["kafka_publish"]
@@ -85,6 +85,48 @@ description = "Writes the final artefact and publishes it."
 model = "coder"              # an explicit model wins over a role
 file_root = "./workspace/publish"
 # system_prompt_file = "/etc/minion/publisher.md"
+
+# ---------------------------------------------------------------------------
+# Skills
+#
+# A skill is a markdown file with frontmatter -- the same shape the Claude Code
+# CLI uses -- that says how a class of work should be done:
+#
+#     ---
+#     name: incident-triage
+#     description: Use when an alert fires and the cause is not yet known.
+#     allowed-tools: http_request, sql_query
+#     ---
+#
+#     1. Establish the symptom before the cause.
+#     2. Prefer the boring explanation.
+#
+# It is not a system prompt and not a permission. Only the name and description
+# go into the prompt; a worker loads the instructions themselves at run time,
+# with the `skill` tool, for the skills it judges relevant to the task -- one,
+# several combined, or none. Two shipped examples live in ./skills.
+#
+# Scope a worker with `skills = [...]` above: what it cannot load, it cannot be
+# talked into following. Turn the mechanism off for a worker entirely with
+# `deny_tools = ["skill"]`.
+# ---------------------------------------------------------------------------
+
+[skills]
+enabled = true
+# Scanned in order; the first directory to define a name wins, so a project
+# skill can shadow a shared one. `<dir>/<name>/SKILL.md` and `<dir>/<name>.md`
+# are both recognized.
+dirs = ["./skills", "/etc/minion/skills"]
+# A loaded skill is re-sent every turn, so an oversized runbook is truncated
+# rather than allowed to eat the context window.
+max_skill_bytes = 32768
+# `/incident-triage checkout is 500ing` invokes that skill by name, Claude Code
+# style: it is resolved before the first completion and inlined into the task,
+# so no turn is spent deciding and none is spent loading. Commands resolve
+# against the worker's own skill scope and grant nothing. Turn this off where
+# prompts arrive from a source in which a leading slash is ordinary text -- the
+# `skill` tool is unaffected either way.
+slash_commands = true
 
 # ---------------------------------------------------------------------------
 # Team
@@ -109,7 +151,25 @@ delegate_roles = ["leader"]
 [runtime]
 worker_threads = 0           # 0 = one per core, capped at 4
 max_blocking_threads = 4
-max_concurrent_runs = 4      # across every worker: this bounds peak memory
+
+# THE concurrency knob -- and the one sentence in this file most worth reading:
+#
+#   **Replicas are the unit of concurrency.** A worker executes one task at a
+#   time, so the number of worker replicas is the ceiling on how many agent
+#   runs can be in flight. `max_concurrent_runs` is a semaphore, and a
+#   semaphore can only *reduce* concurrency -- it cannot create any.
+#
+# With no `[[workers]]` declared, replicas follow this number automatically.
+# When you do declare workers, set `replicas` yourself so the two agree: 8
+# replicas against a cap of 4 measured 7.20 runs/s where 12.35 was available,
+# and 1 replica against a cap of 8 measured 2.05. Startup warns when the
+# numbers contradict each other.
+#
+# Replicas are cheap by design -- ~250 KB each, because tools, skills and MCP
+# sessions are shared by `Arc` and only the mailbox, policy view, preamble and
+# roster entry are per-replica.
+max_concurrent_runs = 4
+
 queue_capacity = 64          # per worker; a full queue is refused, not buffered
 max_history_messages = 40    # older turns are compacted away mid-run
 max_tool_result_bytes = 8192 # one tool cannot put 200 MB into the context
@@ -193,14 +253,61 @@ enabled = true
 api_bind = "0.0.0.0:8080"
 health_bind = "0.0.0.0:9090"
 
+# ---------------------------------------------------------------------------
+# Kafka -- an opt-in connector to an *external* bus.
+#
+# Compiled in only with `cargo build --features kafka`; a default build has no
+# librdkafka in it at all, and `serve --kafka` on such a binary exits non-zero
+# rather than pretending. Nothing internal depends on Kafka: the job queue is
+# an in-process channel and the concurrency bound is an in-process semaphore,
+# so this is a connector at the edge, not plumbing.
+# ---------------------------------------------------------------------------
+
 [kafka]
 enabled = false
-brokers = "localhost:9092"
+brokers = "localhost:9092"   # your bus. There is no bundled broker any more.
 input_topic = "agent.input"
 output_topic = "agent.output"
 monitor_topic = "agent.monitor"
 group_id = "minion-agent"
 publish_heartbeat = false
+
+# Topics the *model* may publish to with the `kafka_publish` tool. Empty means
+# any topic. The topic name on that tool arrives from the prompt, so on a
+# shared bus, name them.
+tool_allowed_topics = []
+
+# --- librdkafka properties, passed through verbatim ------------------------
+#
+# **The highest-value block in this file.** librdkafka pre-buffers 64 MB and
+# 100,000 messages *per partition* by default, and a consumer that retires one
+# message per LLM call fills that within seconds of subscribing and then holds
+# it: measured 87.7 MB of RSS on a backlogged topic against 11.0 MB with these
+# values, with no throughput change.
+#
+# These are now the defaults in code, so this block is documentation rather
+# than a requirement -- but anything set here still wins, which is how a
+# genuinely fast-draining consumer buys the buffer back.
+[kafka.extra]
+"queued.max.messages.kbytes" = "2048"      # librdkafka default: 65536 (64 MB)
+"queued.min.messages"        = "200"       # librdkafka default: 100000
+"fetch.message.max.bytes"    = "262144"
+"fetch.max.bytes"            = "2097152"
+"receive.message.max.bytes"  = "4194304"
+"statistics.interval.ms"     = "0"
+
+# A secured external bus -- which is every managed Kafka -- goes here too.
+# The `kafka` feature compiles librdkafka with TLS, SCRAM and OAUTHBEARER, so
+# these work as written. Values whose keys look like credentials are redacted
+# from every rendering of this config (`Debug`, `Serialize`, `check`).
+#
+# "security.protocol" = "SASL_SSL"
+# "sasl.mechanisms"   = "SCRAM-SHA-512"
+# "sasl.username"     = "minion"
+# "sasl.password"     = "..."
+#
+# Kerberos/GSSAPI needs `--features kafka-gssapi` and system cyrus-sasl
+# headers at build time.
 
 [cron]
 enabled = false
@@ -213,5 +320,25 @@ log_filter = "info,minion=debug"
 json_logs = true
 heartbeat_secs = 60
 shutdown_grace_secs = 30
+
+# Where a finished run's envelope goes: "stdout" | "kafka" | "none".
+#
+# `stdout` is the right default for a container -- the orchestrator's log
+# pipeline is already collecting it, so a cron-only deployment with no broker
+# is still observable from the data plane. `kafka` requires a binary built with
+# `--features kafka` and a configured bus.
+sink = "stdout"
+
 console_enabled = true       # live debug console at http://<api_bind>/console
-trace_buffer = 500           # run-trace events retained for a console that joins late
+trace_buffer = 100           # run-trace events retained for a console that joins late
+trace_detail_bytes = 2048    # bytes of any one payload; buffer x this is the ring's worst case
+
+# Render trace payloads even when no console is connected.
+#
+# Leave this off. Serializing the conversation every turn cost 15% of every
+# run's CPU and 3.6 MB of RSS for a stream that in most deployments has no
+# readers. With it off, an event published while nobody was streaming keeps its
+# summary and loses its body -- so `GET /console/log` shows the shape of an
+# unwatched run, and full detail from the moment someone attaches. Opening the
+# console page attaches that stream, so the interactive path is unaffected.
+trace_detail_always = false

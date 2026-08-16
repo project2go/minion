@@ -41,15 +41,37 @@ pub struct SqlTool {
 }
 
 impl SqlTool {
-    /// Connect using a `postgres://` or `sqlite:` URL.
-    pub async fn connect(url: &str, max_rows: usize) -> Result<Self, SqlError> {
+    /// Prepare a pool for a `postgres://` or `sqlite:` URL.
+    ///
+    /// # F9: lazy, and sized by configuration
+    ///
+    /// This used to `.connect()`, which opens a connection before returning --
+    /// so startup latency was bound to the database's, and a database that was
+    /// briefly down turned a rolling restart into a failed one. The tool is
+    /// optional and its first use is a model deciding to run a query, which is
+    /// hundreds of milliseconds into a run at the earliest; there is nothing to
+    /// gain by paying for the round trip at boot. `connect_lazy` establishes the
+    /// connection on first query instead, and a database that is unreachable
+    /// then fails *that query*, which the model can report, rather than the
+    /// process.
+    ///
+    /// The pool size was also hardcoded at 5. See
+    /// `tools.database_max_connections` for why that is a density ceiling.
+    pub fn connect(
+        url: &str,
+        max_rows: usize,
+        max_connections: u32,
+        idle_timeout_secs: u64,
+    ) -> Result<Self, SqlError> {
         // Required before `Any` can resolve a driver from a URL scheme.
         sqlx::any::install_default_drivers();
 
         let pool = AnyPoolOptions::new()
-            .max_connections(5)
-            .connect(url)
-            .await
+            .max_connections(max_connections.max(1))
+            .idle_timeout(Some(std::time::Duration::from_secs(
+                idle_timeout_secs.max(1),
+            )))
+            .connect_lazy(url)
             .map_err(|e| SqlError::Database(e.to_string()))?;
 
         let backend = url.split(':').next().unwrap_or("sql").to_string();
@@ -58,6 +80,15 @@ impl SqlTool {
             max_rows,
             backend,
         })
+    }
+
+    /// Whether the pool has an established connection.
+    ///
+    /// With `connect_lazy` the failure moves from startup to first use, so it
+    /// has to stay observable somewhere: `/readyz` reports this rather than
+    /// letting a deferred failure be a silent one.
+    pub fn is_connected(&self) -> bool {
+        self.pool.size() > 0
     }
 
     /// Wrap an existing pool (used by tests).

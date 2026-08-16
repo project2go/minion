@@ -1,0 +1,57 @@
+# Optional local Kafka broker, for a lab or a demo.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.broker.yml up
+#
+# This is an *overlay*, not part of the default stack. §2.8 measured the
+# previously-bundled broker at 787 MB resident against empty topics, serving a
+# 3.5 MB agent -- 97.5% of the whole deployment, and the single largest finding
+# in docs/optimization-plan.md. It is here because a throwaway local bus is
+# genuinely useful, not because minion needs one.
+#
+# For anything real, point MINION_KAFKA__BROKERS at an existing bus instead.
+# minion reaches a secured one directly: the image is built with
+# `--features kafka`, which compiles librdkafka with TLS, SCRAM and
+# OAUTHBEARER, so SASL_SSL properties in `[kafka.extra]` work as written.
+services:
+  kafka:
+    # Bitnami removed its Docker Hub images; the ASF image is the maintained
+    # replacement and defaults to KRaft (no ZooKeeper) in a single combined
+    # controller/broker node.
+    image: apache/kafka:3.7.2
+    environment:
+      # The whole finding, in one line. The image defaults to `-Xmx1G -Xms1G`,
+      # and `-Xms` equal to `-Xmx` commits the entire gigabyte at startup and
+      # never returns it -- which is why the broker's RSS was independent of
+      # whether any message had ever been produced. A dev broker does not need
+      # a gigabyte, and the opt-in path should not repeat the mistake.
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms128m"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "controller,broker"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+
+  minion:
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      MINION_KAFKA__ENABLED: "true"
+      MINION_KAFKA__BROKERS: "kafka:9092"
+      MINION_KAFKA__PUBLISH_HEARTBEAT: "true"
+      MINION_OBSERVABILITY__SINK: "kafka"
+    command: ["serve", "--api", "--kafka"]

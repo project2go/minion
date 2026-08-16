@@ -95,9 +95,7 @@ impl ToolPolicy {
         if matches_any(&self.denied, name) {
             format!("tool `{name}` is blocked by policy for this agent; use another approach")
         } else {
-            format!(
-                "tool `{name}` is outside this agent's permitted skill set; use another approach"
-            )
+            format!("tool `{name}` is outside this agent's permitted toolset; use another approach")
         }
     }
 
@@ -254,7 +252,7 @@ mod tests {
         assert!(blocked.contains("another approach"), "{blocked}");
 
         let unlisted = policy.refusal("http_request");
-        assert!(unlisted.contains("skill set"), "{unlisted}");
+        assert!(unlisted.contains("permitted toolset"), "{unlisted}");
     }
 
     #[test]

@@ -1,51 +1,26 @@
-# Local development stack: Kafka + Postgres + the agent.
-# Not a production topology -- single broker, no auth, no persistence tuning.
+# The default stack: one container, holding one process.
+#
+# It used to be three. §2.8 of docs/optimization-plan.md measured the old stack
+# on an idle host and found it 97.5% Kafka broker -- 787 MB of JVM heap and
+# 17.6 MB of Postgres in front of a 3.5 MB agent, with the agent granted a
+# 512 MB limit it needs 11 MB of. That is four deployments on a 4 GB node.
+#
+# Nothing internal needed either service. §2.9 traced the job flow: the queue is
+# a `tokio::sync::mpsc` channel, the concurrency bound is an in-process
+# `Semaphore`, and Kafka is five `Option`-guarded call sites at the process
+# boundary. So both moved out rather than being replaced:
+#
+#   docker compose up                                   # just the agent
+#   docker compose -f docker-compose.yml \
+#                  -f docker-compose.broker.yml up      # + a capped local broker
+#   docker compose -f docker-compose.yml \
+#                  -f docker-compose.postgres.yml up    # + a local database
+#
+# For a real deployment, point MINION_KAFKA__BROKERS at your existing bus and
+# MINION_TOOLS__DATABASE_URL at your existing database. See the README.
 services:
-  kafka:
-    # Bitnami removed its Docker Hub images; the ASF image is the maintained
-    # replacement and defaults to KRaft (no ZooKeeper) in a single combined
-    # controller/broker node.
-    image: apache/kafka:3.7.2
-    environment:
-      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
-      KAFKA_NODE_ID: "1"
-      KAFKA_PROCESS_ROLES: "controller,broker"
-      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
-      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
-      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
-      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
-      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
-    healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1 || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 25s
-
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_PASSWORD: minion
-      POSTGRES_USER: minion
-      POSTGRES_DB: minion
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U minion"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
   minion:
     build: .
-    depends_on:
-      kafka:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
     environment:
       MINION_LLM__API_KEY: ${MINION_LLM__API_KEY:?set MINION_LLM__API_KEY}
       MINION_LLM__BASE_URL: ${MINION_LLM__BASE_URL:-https://api.openai.com/v1}
@@ -56,28 +31,56 @@ services:
       MINION_TEAM__ENABLED: ${MINION_TEAM__ENABLED:-false}
       # Sized for a container, not for the host's core count.
       MINION_RUNTIME__WORKER_THREADS: ${MINION_RUNTIME__WORKER_THREADS:-2}
+      # THE concurrency knob. Worker replicas follow it automatically and cost
+      # ~250 KB each; a worker runs one task at a time, so this is the number
+      # of agent runs that can actually be in flight. See minion.example.toml.
       MINION_RUNTIME__MAX_CONCURRENT_RUNS: ${MINION_RUNTIME__MAX_CONCURRENT_RUNS:-4}
-      MINION_KAFKA__ENABLED: "true"
-      MINION_KAFKA__BROKERS: kafka:9092
-      MINION_KAFKA__PUBLISH_HEARTBEAT: "true"
+
+      # --- Kafka: opt-in, external by default ---------------------------
+      # The image is built with `--features kafka`, so the connector is
+      # present; it is simply not turned on. Point BROKERS at your own bus, or
+      # bring up docker-compose.broker.yml for a throwaway local one.
+      MINION_KAFKA__ENABLED: "${MINION_KAFKA__ENABLED:-false}"
+      MINION_KAFKA__BROKERS: "${MINION_KAFKA__BROKERS:-}"
+      MINION_KAFKA__PUBLISH_HEARTBEAT: "${MINION_KAFKA__PUBLISH_HEARTBEAT:-false}"
+
+      # Where run envelopes go. `stdout` means the orchestrator's log pipeline
+      # already has them; set it to `kafka` once a bus is configured above.
+      MINION_OBSERVABILITY__SINK: "${MINION_OBSERVABILITY__SINK:-stdout}"
+
       MINION_SERVER__ENABLED: "true"
-      # Read-only role is the right posture here; this dev URL is not one.
-      MINION_TOOLS__DATABASE_URL: postgres://minion:minion@postgres/minion
+      # Empty means no `sql_query` tool, which is a clean degrade rather than a
+      # failure. Point it at your own database, or use the postgres overlay.
+      MINION_TOOLS__DATABASE_URL: "${MINION_TOOLS__DATABASE_URL:-}"
       MINION_OBSERVABILITY__JSON_LOGS: "true"
-    command: ["serve", "--api", "--kafka"]
+      # Skills ship in the image at /skills. Point this elsewhere, or mount over
+      # it below, to give the agents your own procedures.
+      MINION_SKILLS__DIRS: ${MINION_SKILLS__DIRS:-[/skills]}
+    command: ["serve", "--api"]
     # volumes:
     #   - ./minion.toml:/etc/minion/minion.toml:ro
-    # The image has no shell and no allocator tuning; memory is bounded by the
-    # runtime limits above rather than by the container limit alone.
+    #   - ./skills:/skills:ro
     deploy:
       resources:
+        # Measured: 11 MB resident with the Kafka consumer draining a backlog,
+        # 3.5 MB idle. 512M was the old limit, and the limit -- not the process
+        # -- is what a scheduler packs against, so it was costing ~24x the
+        # density the process actually supports.
+        reservations:
+          memory: 64M
         limits:
-          memory: 512M
+          memory: 128M
     ports:
       # 8000: trigger API + the live debug console at http://localhost:8000/console
       # (host 8080 is occupied by packngo-tileserver, so the API is published on 8000)
+      #
+      # Only one port is published. Each one costs a ~4.2 MB `docker-proxy`
+      # process on the host -- more, for two ports, than the container itself.
       - "8000:8080"
-      - "9090:9090"
+    expose:
+      # Health stays reachable inside the compose network, where an
+      # orchestrator's probe lives, without a proxy process on the host.
+      - "9090"
     healthcheck:
       # No shell in the image, so the binary checks itself.
       test: ["CMD", "/minion", "check"]

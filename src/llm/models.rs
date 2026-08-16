@@ -20,8 +20,43 @@ use crate::error::{MinionError, Result};
 use crate::llm::engine::{Brain, FallbackBrain, RigBrain};
 use crate::llm::resilient::{CircuitBreaker, ResilientBrain};
 
+/// The one HTTP client every outbound caller in the process shares.
+///
+/// **F5.** `reqwest::Client` is documented as cheap to clone and expensive to
+/// build, and the expensive part is the TLS setup: each one constructs its own
+/// rustls `ClientConfig`, parses its own copy of the root-certificate store, and
+/// keeps its own connection pool. Minion built one per *model*, plus one per
+/// HTTP MCP server -- and 14 to 17 ms of an 18 ms startup elapsed between the
+/// "tool registry assembled" and "model catalogue assembled" log lines, which is
+/// exactly that work. A `minion check` performed **750 `open` syscalls, 738 of
+/// them under `/etc/ssl/certs`**: the trust store walked about three times by a
+/// process whose entire job was to validate config and exit.
+///
+/// Sharing also improves connection reuse against a provider that serves
+/// several models from one host, which is the common case.
+pub fn shared_http_client(timeout_secs: u64) -> reqwest::Client {
+    // Must precede the first client in the process: see
+    // [`crate::install_crypto_provider`].
+    crate::install_crypto_provider();
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs.max(1)))
+        // Long-lived agents make sparse, bursty calls; keeping a warm
+        // connection to the provider is worth more than the idle socket.
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
+        .build()
+        // A client that cannot be built means the TLS backend is unusable, and
+        // every default below is fine -- but `Client::new()` panics on the same
+        // condition, so surface it as one clear failure rather than two.
+        .unwrap_or_default()
+}
+
 /// Build a [`Brain`] for one named model using the configured provider.
-pub fn build_model(config: &LlmConfig, model_name: &str) -> Result<Arc<dyn Brain>> {
+pub fn build_model(
+    config: &LlmConfig,
+    model_name: &str,
+    http: &reqwest::Client,
+) -> Result<Arc<dyn Brain>> {
     if config.api_key.trim().is_empty() {
         return Err(MinionError::Config(
             "llm.api_key is empty (set MINION_LLM__API_KEY or OPENAI_API_KEY)".into(),
@@ -34,6 +69,7 @@ pub fn build_model(config: &LlmConfig, model_name: &str) -> Result<Arc<dyn Brain
             let client = openai::CompletionsClient::builder()
                 .api_key(config.api_key.clone())
                 .base_url(&config.base_url)
+                .http_client(http.clone())
                 .build()
                 .map_err(|e| MinionError::Config(format!("failed to build llm client: {e}")))?;
             Ok(Arc::new(RigBrain::new(
@@ -45,6 +81,7 @@ pub fn build_model(config: &LlmConfig, model_name: &str) -> Result<Arc<dyn Brain
             let client = openai::Client::builder()
                 .api_key(config.api_key.clone())
                 .base_url(&config.base_url)
+                .http_client(http.clone())
                 .build()
                 .map_err(|e| MinionError::Config(format!("failed to build llm client: {e}")))?;
             Ok(Arc::new(RigBrain::new(
@@ -59,24 +96,24 @@ pub fn build_model(config: &LlmConfig, model_name: &str) -> Result<Arc<dyn Brain
 ///
 /// When `fallback_enabled` and the two model ids differ, the primary is wrapped
 /// so that a provider-level failure transparently retries on the fast model.
-pub fn build_brain(config: &LlmConfig) -> Result<Arc<dyn Brain>> {
-    let primary = build_model(config, &config.primary_model)?;
+pub fn build_brain(config: &LlmConfig, http: &reqwest::Client) -> Result<Arc<dyn Brain>> {
+    let primary = build_model(config, &config.primary_model, http)?;
 
     if !config.fallback_enabled || config.fast_model == config.primary_model {
         return Ok(primary);
     }
 
-    let fallback = build_model(config, &config.fast_model)?;
+    let fallback = build_model(config, &config.fast_model, http)?;
     Ok(Arc::new(FallbackBrain::new(primary, fallback)))
 }
 
 /// Build only the fast model, for tasks explicitly flagged as simple.
-pub fn build_fast_brain(config: &LlmConfig) -> Result<Arc<dyn Brain>> {
-    build_model(config, &config.fast_model)
+pub fn build_fast_brain(config: &LlmConfig, http: &reqwest::Client) -> Result<Arc<dyn Brain>> {
+    build_model(config, &config.fast_model, http)
 }
 
 /// Build a [`Brain`] from a fully resolved model entry.
-fn build_resolved(model: &ResolvedModel) -> Result<Arc<dyn Brain>> {
+fn build_resolved(model: &ResolvedModel, http: &reqwest::Client) -> Result<Arc<dyn Brain>> {
     if model.api_key.trim().is_empty() {
         return Err(MinionError::Config(format!(
             "model `{}` has no api key (set its `api_key`, or llm.api_key for all models)",
@@ -89,6 +126,7 @@ fn build_resolved(model: &ResolvedModel) -> Result<Arc<dyn Brain>> {
             let client = openai::CompletionsClient::builder()
                 .api_key(model.api_key.clone())
                 .base_url(&model.base_url)
+                .http_client(http.clone())
                 .build()
                 .map_err(|e| {
                     MinionError::Config(format!("model `{}`: client build failed: {e}", model.name))
@@ -102,6 +140,7 @@ fn build_resolved(model: &ResolvedModel) -> Result<Arc<dyn Brain>> {
             let client = openai::Client::builder()
                 .api_key(model.api_key.clone())
                 .base_url(&model.base_url)
+                .http_client(http.clone())
                 .build()
                 .map_err(|e| {
                     MinionError::Config(format!("model `{}`: client build failed: {e}", model.name))
@@ -152,7 +191,7 @@ impl std::fmt::Debug for ModelRegistry {
 
 impl ModelRegistry {
     /// Build every configured model, wiring per-model fallbacks.
-    pub fn build(config: &Config) -> Result<Self> {
+    pub fn build(config: &Config, http: &reqwest::Client) -> Result<Self> {
         let catalogue = config.effective_models();
         if catalogue.is_empty() {
             return Err(MinionError::Config("no models are configured".into()));
@@ -175,7 +214,7 @@ impl ModelRegistry {
                     .or_insert_with(|| Arc::new(CircuitBreaker::from_config(&config.resilience))),
             );
             let brain: Arc<dyn Brain> = Arc::new(
-                ResilientBrain::new(build_resolved(&resolved)?, &config.resilience)
+                ResilientBrain::new(build_resolved(&resolved, http)?, &config.resilience)
                     .with_breaker(breaker),
             );
             bare.insert(entry.name.clone(), brain);
@@ -320,6 +359,14 @@ impl ModelRegistry {
 
 #[cfg(test)]
 mod tests {
+    /// F5: one client, shared. Built per test rather than once, because a
+    /// `reqwest::Client` holds a connection pool and tests must not share
+    /// sockets -- but every model *within* one test shares one, which is the
+    /// property being exercised.
+    fn http() -> reqwest::Client {
+        super::shared_http_client(30)
+    }
+
     use super::*;
 
     fn config() -> LlmConfig {
@@ -335,7 +382,7 @@ mod tests {
         // message an hour after deploy.
         let mut cfg = config();
         cfg.api_key = "  ".into();
-        let err = build_brain(&cfg).err().expect("empty key must be rejected");
+        let err = build_brain(&cfg, &http()).err().expect("empty key must be rejected");
         assert!(err.to_string().contains("api_key"));
     }
 
@@ -344,7 +391,7 @@ mod tests {
         let mut cfg = config();
         cfg.primary_model = "deepseek-chat".into();
         cfg.fallback_enabled = false;
-        let brain = build_brain(&cfg).expect("builds");
+        let brain = build_brain(&cfg, &http()).expect("builds");
         assert_eq!(brain.model_name(), "deepseek-chat");
     }
 
@@ -355,7 +402,7 @@ mod tests {
         let mut cfg = config();
         cfg.primary_model = "same".into();
         cfg.fast_model = "same".into();
-        let brain = build_brain(&cfg).expect("builds");
+        let brain = build_brain(&cfg, &http()).expect("builds");
         assert_eq!(brain.model_name(), "same");
     }
 
@@ -364,7 +411,7 @@ mod tests {
         let mut cfg = config();
         cfg.base_url = "http://vllm.internal:8000/v1".into();
         cfg.primary_model = "qwen3-32b".into();
-        assert!(build_brain(&cfg).is_ok());
+        assert!(build_brain(&cfg, &http()).is_ok());
     }
 
     fn catalogue(models: serde_json::Value) -> Config {
@@ -381,7 +428,7 @@ mod tests {
             {"name": "planner", "model": "big", "roles": ["default", "planning"]},
             {"name": "cheap", "model": "small", "roles": ["summary", "fast"]},
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
 
         assert_eq!(
             registry
@@ -409,7 +456,7 @@ mod tests {
             {"name": "local", "model": "qwen3-32b", "roles": ["summary"],
              "base_url": "http://vllm:8000/v1", "api_key": "local-key"},
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
         assert_eq!(registry.names(), vec!["hosted", "local"]);
 
         let described = registry.describe();
@@ -426,7 +473,7 @@ mod tests {
         ]))
         .unwrap();
 
-        let err = ModelRegistry::build(&config).expect_err("no credential");
+        let err = ModelRegistry::build(&config, &http()).expect_err("no credential");
         assert!(err.to_string().contains("api key"), "{err}");
     }
 
@@ -436,7 +483,7 @@ mod tests {
             {"name": "planner", "model": "big", "roles": ["default", "planning"]},
             {"name": "cheap", "model": "small", "roles": ["summary"]},
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
 
         let brain = registry
             .resolve(Some("cheap"), Some(&ModelRole::new("planning")))
@@ -450,7 +497,7 @@ mod tests {
             {"name": "planner", "model": "big", "roles": ["default", "planning"]},
             {"name": "cheap", "model": "small", "roles": ["summary"]},
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
 
         assert_eq!(
             registry
@@ -469,7 +516,7 @@ mod tests {
         let config = catalogue(serde_json::json!([
             {"name": "planner", "model": "big", "roles": ["default"]}
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
 
         assert!(registry.resolve(Some("ghost"), None).is_err());
         assert!(
@@ -485,7 +532,7 @@ mod tests {
             {"name": "first", "model": "a", "roles": ["coding"]},
             {"name": "second", "model": "b", "roles": ["coding"]},
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
         assert_eq!(
             registry
                 .for_role(&ModelRole::new("coding"))
@@ -500,7 +547,7 @@ mod tests {
         let config = catalogue(serde_json::json!([
             {"name": "only", "model": "a", "roles": ["coding"]}
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
         assert_eq!(registry.default_brain().model_name(), "a");
     }
 
@@ -510,7 +557,7 @@ mod tests {
             {"name": "primary", "model": "big", "roles": ["default"], "fallback": "backup"},
             {"name": "backup", "model": "small", "roles": ["fast"]},
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
         // The wrapper reports the primary's name; the fallback is invisible
         // until the primary actually fails.
         assert_eq!(registry.by_name("primary").unwrap().model_name(), "big");
@@ -528,7 +575,7 @@ mod tests {
         ]))
         .unwrap();
 
-        let err = ModelRegistry::build(&config).expect_err("cycle");
+        let err = ModelRegistry::build(&config, &http()).expect_err("cycle");
         assert!(err.to_string().contains("cycle"), "{err}");
     }
 
@@ -538,7 +585,7 @@ mod tests {
         // has on disk today.
         let mut config = Config::default();
         config.llm.api_key = "sk-test".into();
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
 
         assert_eq!(registry.names(), vec!["fast", "primary"]);
         assert_eq!(
@@ -563,7 +610,7 @@ mod tests {
             {"name": "small", "model": "b", "roles": ["fast"]},
             {"name": "local", "model": "c", "base_url": "http://vllm:8000/v1"},
         ]));
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
 
         let big = registry.breaker_for("big").expect("has a breaker");
         let small = registry.breaker_for("small").expect("has a breaker");
@@ -584,16 +631,16 @@ mod tests {
             {"name": "only", "model": "m", "roles": ["default"]}
         ]));
         config.resilience.breaker_threshold = 1;
-        let registry = ModelRegistry::build(&config).expect("builds");
+        let registry = ModelRegistry::build(&config, &http()).expect("builds");
 
         let breaker = registry.breaker_for("only").expect("breaker");
         assert_eq!(
-            breaker.state().await,
+            breaker.state(),
             crate::llm::resilient::BreakerState::Closed
         );
-        breaker.record_failure().await;
+        breaker.record_failure();
         assert_eq!(
-            breaker.state().await,
+            breaker.state(),
             crate::llm::resilient::BreakerState::Open,
             "the registry's breaker is live, not decorative"
         );
@@ -604,6 +651,6 @@ mod tests {
         let mut cfg = config();
         cfg.provider = Provider::OpenAiResponses;
         cfg.base_url = "https://api.openai.com/v1".into();
-        assert!(build_brain(&cfg).is_ok());
+        assert!(build_brain(&cfg, &http()).is_ok());
     }
 }

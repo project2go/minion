@@ -1,9 +1,15 @@
 //! `kafka_publish` -- emit an event to a topic from inside the loop.
 //!
-//! The producer sits behind the [`EventPublisher`] trait. That indirection is
-//! not ceremony: it lets the tool's policy (topic allowlist, payload shaping)
-//! be tested with no broker, and it lets the Kafka *trigger* and the Kafka
-//! *tool* share one producer instance.
+//! The producer sits behind the [`EventPublisher`] trait, which lives in
+//! [`crate::tools::publisher`] rather than here. That is not tidying: the trait
+//! is the seam that lets this whole module be compiled out (F19) while a build
+//! without a broker still has somewhere to send a run envelope (F21).
+//!
+//! Everything in this file is behind `--features kafka`, including the
+//! model-facing tool. Leaving `KafkaTool` ungated would compile -- it takes an
+//! `Arc<dyn EventPublisher>` -- and would register a `kafka_publish` tool backed
+//! by the stdout sink on a binary with no Kafka in it. The agent would be told
+//! it can publish to a topic and would silently write to a log instead.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +19,14 @@ use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rig_core::tool::PortableTool;
 use serde::Deserialize;
-use thiserror::Error;
 
 use crate::config::KafkaConfig;
+pub use crate::tools::publisher::EventPublisher;
+pub use crate::tools::publisher::PublishError;
+
+/// Historical name for [`PublishError`], kept so call sites and tests written
+/// against the Kafka-only world still read naturally.
+pub type KafkaToolError = PublishError;
 
 #[derive(Debug, Deserialize)]
 pub struct KafkaArgs {
@@ -26,36 +37,6 @@ pub struct KafkaArgs {
     /// Optional partition key.
     #[serde(default)]
     pub key: Option<String>,
-}
-
-#[derive(Debug, Error)]
-pub enum KafkaToolError {
-    #[error("topic must not be empty")]
-    EmptyTopic,
-    #[error("topic `{topic}` is not in the allowlist")]
-    TopicNotAllowed { topic: String },
-    #[error("publish failed: {0}")]
-    Publish(String),
-}
-
-/// Anything that can put bytes on a topic.
-#[async_trait]
-pub trait EventPublisher: Send + Sync {
-    async fn publish(
-        &self,
-        topic: &str,
-        key: Option<&str>,
-        payload: &str,
-    ) -> Result<(), KafkaToolError>;
-
-    /// Block until buffered messages are delivered.
-    ///
-    /// Defaults to a no-op so in-memory and test publishers need not implement
-    /// it; the librdkafka producer overrides it, which is what makes graceful
-    /// shutdown actually durable.
-    fn flush(&self, _timeout: Duration) -> Result<(), KafkaToolError> {
-        Ok(())
-    }
 }
 
 /// The real librdkafka-backed publisher.
@@ -119,6 +100,10 @@ impl EventPublisher for RdKafkaPublisher {
         self.producer
             .flush(timeout)
             .map_err(|e| KafkaToolError::Publish(e.to_string()))
+    }
+
+    fn describe(&self) -> &'static str {
+        "kafka"
     }
 }
 
@@ -201,46 +186,10 @@ impl PortableTool for KafkaTool {
     }
 }
 
-#[cfg(test)]
-pub mod testing {
-    use super::*;
-
-    /// Records what would have been published.
-    #[derive(Default)]
-    pub struct RecordingPublisher {
-        pub sent: std::sync::Mutex<Vec<(String, Option<String>, String)>>,
-        pub fail: bool,
-    }
-
-    impl RecordingPublisher {
-        pub fn failing() -> Self {
-            Self {
-                fail: true,
-                ..Default::default()
-            }
-        }
-    }
-
-    #[async_trait]
-    impl EventPublisher for RecordingPublisher {
-        async fn publish(
-            &self,
-            topic: &str,
-            key: Option<&str>,
-            payload: &str,
-        ) -> Result<(), KafkaToolError> {
-            if self.fail {
-                return Err(KafkaToolError::Publish("broker unreachable".into()));
-            }
-            self.sent.lock().unwrap().push((
-                topic.to_string(),
-                key.map(str::to_string),
-                payload.to_string(),
-            ));
-            Ok(())
-        }
-    }
-}
+/// Re-exported so `crate::tools::kafka::testing::RecordingPublisher` keeps
+/// working for the tests written before the seam moved.
+#[cfg(any(test, feature = "testing"))]
+pub use crate::tools::publisher::testing;
 
 #[cfg(test)]
 mod tests {

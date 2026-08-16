@@ -46,6 +46,37 @@ pub trait Brain: Send + Sync {
 }
 
 /// Adapter turning any `rig` [`CompletionModel`] into a [`Brain`].
+///
+/// # A note on F4, and why this type does not cache
+///
+/// `docs/optimization-plan.md` measures per-LLM-call CPU rising 4.00 → 6.35 ms
+/// as a conversation grows from 3 to 17 messages, and attributes the
+/// super-linear part to the deep copies taken here: the whole history and every
+/// tool schema, cloned on every turn. The proposed fix was to cache the tool
+/// definitions, which never change, and to borrow the history if `rig` allowed
+/// it.
+///
+/// **Neither is available at `rig-core` 0.41, and the reason is worth recording
+/// so it is not re-derived.** Both builder methods take ownership:
+///
+/// ```text
+/// pub fn messages(self, messages: impl IntoIterator<Item = Message>) -> Self
+/// pub fn tools(self, tools: Vec<ToolDefinition>) -> Self
+/// ```
+///
+/// A cached `Arc<Vec<ToolDefinition>>` still has to be deep-cloned to satisfy
+/// `tools(Vec<_>)`, so caching would add a mutex and a comparison and save
+/// nothing — a fix that measures as a small regression is worse than the
+/// problem. The same argument rules out `Vec<Arc<Message>>` for the history,
+/// which the plan already flags: `(*arc).clone()` copies exactly as before.
+///
+/// What remains true: the conversation genuinely is re-sent to the provider
+/// every turn, so serializing it every turn is inherent. Only the *extra* copy
+/// in front of that serialization is waste, and removing it needs a borrowing
+/// API upstream. `benches/agent.rs::turn_cpu_scaling` and
+/// `tests/footprint.rs::turn_cpu_scaling_is_flat` measure the curve, so the day
+/// `rig` gains `messages(impl IntoIterator<Item = &Message>)` the win is
+/// visible rather than assumed.
 pub struct RigBrain<M: CompletionModel> {
     model: M,
     model_name: String,
@@ -77,6 +108,8 @@ where
             .split_last()
             .ok_or_else(|| MinionError::Llm("cannot complete with an empty history".into()))?;
 
+        // Both clones are forced by rig's builder, which consumes owned values.
+        // See the type-level note on F4 above before "optimizing" either one.
         let mut builder = CompletionRequestBuilder::new(self.model.clone(), prompt.clone())
             .messages(prior.iter().cloned())
             .tools(request.tools.to_vec());
@@ -151,7 +184,7 @@ impl Brain for FallbackBrain {
 /// Scripted [`Brain`] implementations used by the loop and trigger tests.
 ///
 /// Compiled for tests only -- it must never be reachable from a release binary.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::*;
     use std::sync::Mutex;
@@ -167,6 +200,22 @@ pub mod testing {
         pub calls: AtomicUsize,
         pub seen_histories: Mutex<Vec<Vec<Message>>>,
         pub seen_tools: Mutex<Vec<Vec<String>>>,
+        /// The system preamble sent each turn -- what the model was told
+        /// before it saw anything the run itself produced.
+        pub seen_preambles: Mutex<Vec<String>>,
+        /// Whether to record what each turn was handed.
+        ///
+        /// **On for tests, off for benchmarks, and the distinction matters.**
+        /// Recording deep-clones the whole history every turn *and keeps every
+        /// copy*, so the double is O(n^2) in the same quantity the loop is
+        /// being measured for. A benchmark that leaves this on is measuring the
+        /// harness: `turn_cpu_scaling_is_flat` read **+482%** with recording on
+        /// against a true figure a fraction of that.
+        ///
+        /// This is the same trap §9.5 of `docs/optimization-plan.md` records
+        /// under "one test was discarded as invalid" -- control for the rig
+        /// before trusting the result.
+        record: bool,
     }
 
     impl ScriptedBrain {
@@ -177,6 +226,18 @@ pub mod testing {
                 calls: AtomicUsize::new(0),
                 seen_histories: Mutex::new(Vec::new()),
                 seen_tools: Mutex::new(Vec::new()),
+                seen_preambles: Mutex::new(Vec::new()),
+                record: true,
+            }
+        }
+
+        /// The same brain, recording nothing.
+        ///
+        /// For benchmarks and any measurement of per-turn cost. See `record`.
+        pub fn quiet(name: &str, script: Vec<Result<Vec<AssistantContent>>>) -> Self {
+            Self {
+                record: false,
+                ..Self::new(name, script)
             }
         }
 
@@ -203,17 +264,23 @@ pub mod testing {
 
         async fn complete(&self, request: BrainRequest<'_>) -> Result<Vec<AssistantContent>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.seen_histories
-                .lock()
-                .unwrap()
-                .push(request.history.to_vec());
-            self.seen_tools.lock().unwrap().push(
-                request
-                    .tools
-                    .iter()
-                    .map(|t| t.name.clone())
-                    .collect::<Vec<_>>(),
-            );
+            if self.record {
+                self.seen_histories
+                    .lock()
+                    .unwrap()
+                    .push(request.history.to_vec());
+                self.seen_preambles
+                    .lock()
+                    .unwrap()
+                    .push(request.preamble.to_string());
+                self.seen_tools.lock().unwrap().push(
+                    request
+                        .tools
+                        .iter()
+                        .map(|t| t.name.clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
 
             let mut script = self.script.lock().unwrap();
             match script.pop_front() {

@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rig_core::OneOrMany;
-use rig_core::completion::message::UserContent;
+use rig_core::completion::message::{Text, UserContent};
 use rig_core::completion::{AssistantContent, Message, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -45,6 +45,7 @@ use crate::error::{MinionError, Result};
 use crate::id::InstanceId;
 use crate::llm::engine::{Brain, BrainRequest};
 use crate::monitor::trace::{RunTrace, TraceBus};
+use crate::skills::SkillLibrary;
 use crate::tools::registry::ToolRegistry;
 
 /// Marker left in place of turns dropped by compaction.
@@ -170,29 +171,61 @@ fn truncate_result(text: String, max_bytes: usize) -> String {
     truncated
 }
 
-/// Render the conversation the way it will reach the provider.
+/// Render the conversation the way it will reach the provider, newest first,
+/// stopping once `budget` bytes have been spent.
 ///
 /// The console shows this verbatim, because "what did we actually send" is the
 /// question a prompt bug is answered by, and a summary of the messages is
 /// exactly the thing that hides the bug. Serialization is by `serde`, so the
-/// shape matches the wire format rather than a hand-written approximation;
-/// the bus clips the result to its payload ceiling.
-fn render_request(preamble: &str, history: &[Message]) -> String {
+/// shape matches the wire format rather than a hand-written approximation.
+///
+/// Two deliberate departures from the obvious implementation, both from F3:
+///
+/// * **Newest first, to a budget.** The bus clips this to a couple of KB, and
+///   the old version serialized the entire history -- up to ~320 KB at the
+///   shipped limits -- to keep the first 2 KB of it. Worse, it kept the wrong
+///   end: the head of a conversation is the part the reader already knows.
+/// * **`to_string`, not `to_string_pretty`.** Indentation is roughly a third of
+///   the bytes and all of it is presentation, which the console can apply
+///   client-side.
+fn render_request(preamble: &str, history: &[Message], budget: usize) -> String {
     let mut rendered = String::new();
     if !preamble.is_empty() {
         rendered.push_str("[system]\n");
         rendered.push_str(preamble);
         rendered.push_str("\n\n");
     }
-    rendered.push_str(&render_messages(history));
+
+    // Walk backwards accumulating messages until the budget is spent, then
+    // present them in conversation order.
+    let mut chosen: Vec<&Message> = Vec::new();
+    let mut spent = rendered.len();
+    for message in history.iter().rev() {
+        let encoded = render_messages(std::slice::from_ref(message));
+        if spent + encoded.len() > budget && !chosen.is_empty() {
+            rendered.push_str(&format!(
+                "[... {} earlier message(s) not shown]\n",
+                history.len() - chosen.len()
+            ));
+            break;
+        }
+        spent += encoded.len();
+        chosen.push(message);
+    }
+    chosen.reverse();
+
+    for message in chosen {
+        rendered.push_str(&render_messages(std::slice::from_ref(message)));
+        rendered.push('\n');
+    }
     rendered
 }
 
-/// Messages as pretty JSON, falling back to `Debug` for anything that will not
+/// Messages as JSON, falling back to `Debug` for anything that will not
 /// serialize -- a trace event that is hard to read still beats one that is
 /// missing.
 fn render_messages(history: &[Message]) -> String {
-    serde_json::to_string_pretty(history).unwrap_or_else(|_| format!("{history:?}"))
+    serde_json::to_string(history).unwrap_or_else(|_| format!("{history:?}"))
 }
 
 /// Mutable state threaded through the turn loop.
@@ -203,7 +236,7 @@ fn render_messages(history: &[Message]) -> String {
 struct RunProgress {
     /// Highest turn reached.
     turns: usize,
-    tool_calls: Vec<ToolCallRecord>,
+    tool_calls: std::collections::VecDeque<ToolCallRecord>,
     dropped_tool_calls: usize,
     compacted_messages: usize,
 }
@@ -214,10 +247,45 @@ pub struct ToolCallRecord {
     pub turn: usize,
     pub tool: String,
     pub arguments: serde_json::Value,
-    /// Model-visible result (or error text, when `ok` is false).
+    /// The first [`TRANSCRIPT_PREVIEW_BYTES`] of the model-visible result (or
+    /// of the error text, when `ok` is false).
+    ///
+    /// F11: this used to be the whole payload, duplicating bytes the
+    /// conversation history already held -- up to 800 KB per run at the shipped
+    /// limits, multiplied by every in-flight run, and serialized into every
+    /// response envelope. The transcript answers "what did it do"; the history
+    /// answers "what did it see".
     pub result: String,
+    /// Size of the untruncated result, so a preview is never mistaken for the
+    /// whole thing.
+    #[serde(default)]
+    pub result_bytes: usize,
     pub ok: bool,
     pub duration_ms: u128,
+}
+
+/// Bytes of a tool result retained in the run transcript.
+///
+/// Enough to see which query ran and how it began to go wrong; small enough
+/// that a 100-call transcript is tens of kilobytes rather than most of a
+/// megabyte.
+pub const TRANSCRIPT_PREVIEW_BYTES: usize = 512;
+
+/// First `max_bytes` of `text`, on a char boundary, marked when shortened.
+fn preview_of(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[transcript preview: {} of {} bytes; the model saw the full result]",
+        &text[..end],
+        end,
+        text.len()
+    )
 }
 
 /// A completed agent run.
@@ -240,6 +308,11 @@ pub struct AgentRun {
     /// History messages compacted away during the run.
     #[serde(default)]
     pub compacted_messages: usize,
+    /// Skills the operator named with `/<name>` in the prompt, whose
+    /// instructions were inlined before the first turn. Empty when the prompt
+    /// carried no command. See [`crate::skills::invoke`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invoked_skills: Vec<String>,
 }
 
 /// Serializable envelope published to Kafka / returned over REST.
@@ -269,6 +342,11 @@ pub struct RunOutcome {
     pub worker: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped_tool_calls: usize,
+    /// Procedures the prompt invoked by name. Whether the runbook was actually
+    /// followed is the first question asked of an incident writeup, so the
+    /// answer travels with the result rather than staying in the logs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invoked_skills: Vec<String>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -290,6 +368,7 @@ impl RunOutcome {
                 agent_id: None,
                 worker: None,
                 dropped_tool_calls: run.dropped_tool_calls,
+                invoked_skills: run.invoked_skills,
             },
             Err(error) => Self {
                 ok: false,
@@ -303,6 +382,7 @@ impl RunOutcome {
                 agent_id: None,
                 worker: None,
                 dropped_tool_calls: 0,
+                invoked_skills: Vec::new(),
             },
         }
     }
@@ -344,6 +424,10 @@ pub struct ReactLoop {
     /// Live debug stream. Every run publishes its reasoning, requests,
     /// completions, and tool traffic here for the web console to render.
     trace: Option<(Arc<TraceBus>, Arc<str>)>,
+    /// The procedures this loop can resolve from a `/<name>` command in the
+    /// prompt. `None` means an agent that has no skills, where a slash is only
+    /// ever a path.
+    skills: Option<Arc<SkillLibrary>>,
 }
 
 impl ReactLoop {
@@ -359,6 +443,7 @@ impl ReactLoop {
             tool_timeout: Duration::from_secs(60),
             run_timeout: None,
             trace: None,
+            skills: None,
         }
     }
 
@@ -415,6 +500,17 @@ impl ReactLoop {
         self
     }
 
+    /// Let this loop resolve `/<name>` commands in the prompts it is given.
+    ///
+    /// Set from the *worker's* library, not the process-wide one: a worker
+    /// scoped to two skills must not be able to invoke a third by name any more
+    /// than it could load one. An empty library is stored as `None`, so an
+    /// agent without skills keeps the no-op path.
+    pub fn with_skills(mut self, skills: Arc<SkillLibrary>) -> Self {
+        self.skills = (!skills.is_empty()).then_some(skills);
+        self
+    }
+
     pub fn with_max_turns(mut self, max_turns: usize) -> Self {
         self.max_turns = max_turns;
         self
@@ -430,6 +526,16 @@ impl ReactLoop {
 
     pub fn tools(&self) -> &Arc<ToolRegistry> {
         &self.tools
+    }
+
+    /// The procedures this loop resolves from `/<name>` in a prompt, if any.
+    pub fn skills(&self) -> Option<&Arc<SkillLibrary>> {
+        self.skills.as_ref()
+    }
+
+    /// The system preamble this loop sends every turn.
+    pub fn preamble(&self) -> &str {
+        &self.preamble
     }
 
     pub fn model_name(&self) -> &str {
@@ -470,6 +576,11 @@ impl ReactLoop {
             return Err(MinionError::Llm("cannot run with an empty prompt".into()));
         }
 
+        // Before anything reaches a provider: an operator who typed
+        // `/incident-triage` has already chosen the procedure, so it is
+        // resolved here rather than offered to the model as a suggestion.
+        let invoked_skills = self.expand_invocations(&mut history);
+
         let started = Instant::now();
         let deadline = self.run_timeout.map(|limit| started + limit);
         let definitions: &[ToolDefinition] = self.tools.definitions();
@@ -481,16 +592,22 @@ impl ReactLoop {
             .as_ref()
             .map(|(bus, worker)| bus.run(InstanceId::generate("run").as_str(), worker.as_ref()));
         if let Some(trace) = &trace {
+            // Cloned into the closure rather than rendered here: with no
+            // subscriber the clone is the only cost, and it is one message.
+            let prompt = history.last().cloned();
             trace.run_start(
                 self.brain.model_name(),
                 self.max_turns,
                 definitions.len(),
-                &render_messages(&history[history.len().saturating_sub(1)..]),
+                move || match prompt {
+                    Some(message) => render_messages(std::slice::from_ref(&message)),
+                    None => String::new(),
+                },
             );
         }
 
         let mut progress = RunProgress::default();
-        let result = self
+        let mut result = self
             .turns(
                 &mut history,
                 control,
@@ -501,6 +618,10 @@ impl ReactLoop {
                 &mut progress,
             )
             .await;
+
+        if let Ok(run) = &mut result {
+            run.invoked_skills = invoked_skills;
+        }
 
         if let Some(trace) = &trace {
             let elapsed = started.elapsed().as_millis() as u64;
@@ -513,6 +634,65 @@ impl ReactLoop {
         }
 
         result
+    }
+
+    /// Rewrite the newest operator message so that any `/<name>` it contains
+    /// arrives as the procedure itself.
+    ///
+    /// Only the newest one, and only when it is text the operator typed: a tool
+    /// result full of log lines is not a place to go looking for commands, and
+    /// an earlier turn's command was already expanded when it was new.
+    fn expand_invocations(&self, history: &mut [Message]) -> Vec<String> {
+        let Some(library) = self.skills.as_ref() else {
+            return Vec::new();
+        };
+        let Some(message) = history
+            .iter_mut()
+            .rev()
+            .find(|message| matches!(message, Message::User { .. }) && !is_tool_result(message))
+        else {
+            return Vec::new();
+        };
+        let Message::User { content } = message else {
+            return Vec::new();
+        };
+
+        let mut blocks: Vec<UserContent> = content.iter().cloned().collect();
+        let Some(text) = blocks.iter_mut().find_map(|block| match block {
+            UserContent::Text(text) => Some(text),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+
+        let expansion = library.expand_invocations(&text.text);
+        if expansion.is_empty() {
+            return Vec::new();
+        }
+
+        if !expansion.unknown.is_empty() {
+            // Usually a typo; occasionally a command from a runbook written
+            // for a worker with a wider skill scope than this one.
+            warn!(
+                unknown = ?expansion.unknown,
+                available = ?library.names(),
+                "prompt named a skill command that does not exist"
+            );
+        }
+        if !expansion.invoked.is_empty() {
+            info!(
+                skills = ?expansion.invoked,
+                "skills invoked by name from the prompt"
+            );
+        }
+
+        *text = Text::new(expansion.prompt);
+        *content = match OneOrMany::many(blocks) {
+            Ok(content) => content,
+            // Unreachable: the blocks came from a non-empty `OneOrMany`.
+            Err(_) => return Vec::new(),
+        };
+        expansion.invoked
     }
 
     /// The turn loop proper, split out so that [`Self::execute`] can publish a
@@ -555,12 +735,25 @@ impl ReactLoop {
                 }
                 // The exact conversation the provider is about to see, which is
                 // the one thing a log of "the agent did X" can never tell you.
-                trace.llm_request(
-                    turn,
-                    self.brain.model_name(),
-                    history.len(),
-                    render_request(&self.preamble, history),
-                );
+                //
+                // F3: this used to serialize the whole history, every turn,
+                // unconditionally -- 15% of a run's CPU for a stream that
+                // usually had no readers. The work now happens inside the
+                // closure, which the bus invokes only when someone is watching,
+                // and only up to the ceiling the bus will retain anyway.
+                if trace.wants_detail() {
+                    let preamble = Arc::clone(&self.preamble);
+                    let budget = trace.max_detail_bytes();
+                    let snapshot = history.clone();
+                    trace.llm_request(
+                        turn,
+                        self.brain.model_name(),
+                        history.len(),
+                        move || render_request(&preamble, &snapshot, budget),
+                    );
+                } else {
+                    trace.llm_request(turn, self.brain.model_name(), history.len(), String::new);
+                }
             }
 
             let call_started = Instant::now();
@@ -615,11 +808,16 @@ impl ReactLoop {
                 return Ok(AgentRun {
                     output: text,
                     turns: turn,
-                    tool_calls: std::mem::take(&mut progress.tool_calls),
+                    // `AgentRun` is a serialized envelope, so the deque is
+                    // converted back to a `Vec` exactly once, at the end.
+                    tool_calls: std::mem::take(&mut progress.tool_calls).into(),
                     model: self.brain.model_name().to_string(),
                     duration_ms,
                     dropped_tool_calls: progress.dropped_tool_calls,
                     compacted_messages: progress.compacted_messages,
+                    // Stamped by `execute`, which is where the prompt was
+                    // expanded; the turn loop never sees a skill.
+                    invoked_skills: Vec::new(),
                 });
             }
 
@@ -685,15 +883,27 @@ impl ReactLoop {
 
                 // Retain the most recent calls: when a run goes wrong, the tail
                 // is the part that explains why.
+                //
+                // F12: `VecDeque::pop_front` rather than `Vec::remove(0)`,
+                // which memmoved up to 100 records on every tool call past the
+                // cap -- in the hot loop, for nothing.
                 if progress.tool_calls.len() >= self.limits.max_transcript_calls {
-                    progress.tool_calls.remove(0);
+                    progress.tool_calls.pop_front();
                     progress.dropped_tool_calls += 1;
                 }
-                progress.tool_calls.push(ToolCallRecord {
+                // F11: the transcript keeps a *preview*, not a second copy.
+                // The full payload lives in the history, which is where the
+                // model reads it; the transcript is a diagnostic surface
+                // returned in the response envelope. At the shipped limits the
+                // duplicate cost up to 800 KB per run and went out on the wire
+                // in every response.
+                let preview = preview_of(&payload, TRANSCRIPT_PREVIEW_BYTES);
+                progress.tool_calls.push_back(ToolCallRecord {
                     turn,
                     tool: name,
                     arguments,
-                    result: payload.clone(),
+                    result: preview,
+                    result_bytes: payload.len(),
                     ok,
                     duration_ms,
                 });
@@ -814,6 +1024,10 @@ mod tests {
         registry.register_dyn(Arc::new(EchoTool::new("echo")));
 
         let bus = crate::monitor::trace::TraceBus::new(100);
+        // Stand in for an operator with the console open. F3 makes payloads
+        // conditional on a live subscriber, so a test that asserts on payloads
+        // has to be one.
+        let _watching = bus.subscribe();
         let agent = loop_with(brain, registry, 5).with_trace(Arc::clone(&bus), "researcher");
         agent.run("do the thing").await.expect("run succeeds");
 
@@ -851,6 +1065,8 @@ mod tests {
         };
 
         // What went out, what came back, what the tool was asked, what it said.
+        // Payloads exist because this test subscribed before running: F3 makes
+        // detail conditional on someone actually watching.
         let request = by_kind(EventKind::LlmRequest);
         let detail = request.detail.as_deref().expect("request body");
         assert!(detail.contains("be useful"), "the preamble is shown");
@@ -884,6 +1100,7 @@ mod tests {
         registry.register_dyn(Arc::new(EchoTool::new("echo")));
 
         let bus = crate::monitor::trace::TraceBus::new(100);
+        let _watching = bus.subscribe();
         let agent = loop_with(brain, registry, 2).with_trace(Arc::clone(&bus), "researcher");
         agent
             .run("loop forever")
@@ -898,6 +1115,42 @@ mod tests {
         assert_eq!(end.ok, Some(false));
         assert_eq!(end.turn, Some(2), "both turns were spent");
         assert!(end.detail.as_deref().unwrap().contains("max turns"));
+    }
+
+    #[tokio::test]
+    async fn a_traced_run_with_nobody_watching_skips_the_payloads() {
+        // F3, measured at 15% of a run's CPU and 3.6 MB of RSS. The events
+        // still describe the run; only the expensive bodies are skipped.
+        let brain = Arc::new(ScriptedBrain::new(
+            "test-model",
+            vec![
+                call_turn("call-1", "echo", serde_json::json!({"q": 1})),
+                text_turn("done"),
+            ],
+        ));
+        let mut registry = ToolRegistry::new();
+        registry.register_dyn(Arc::new(EchoTool::new("echo")));
+
+        let bus = crate::monitor::trace::TraceBus::new(100);
+        // Deliberately no subscriber.
+        let agent = loop_with(brain, registry, 5).with_trace(Arc::clone(&bus), "researcher");
+        agent.run("do the thing").await.expect("run succeeds");
+
+        let events = bus.replay(0);
+        assert!(!events.is_empty(), "the run is still traced");
+        let request = events
+            .iter()
+            .find(|event| event.kind == crate::monitor::trace::EventKind::LlmRequest)
+            .expect("the request event is still published");
+        assert_eq!(
+            request.detail, None,
+            "the conversation must not be serialized for an empty audience"
+        );
+        assert!(
+            request.summary.contains("test-model"),
+            "the summary still says what happened: {}",
+            request.summary
+        );
     }
 
     #[tokio::test]
@@ -1599,6 +1852,7 @@ mod tests {
                 duration_ms: 1,
                 dropped_tool_calls: 0,
                 compacted_messages: 0,
+                invoked_skills: vec![],
             }),
             None,
         );

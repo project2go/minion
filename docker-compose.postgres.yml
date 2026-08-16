@@ -1,0 +1,29 @@
+# Optional local Postgres, for exercising the `sql_query` tool.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up
+#
+# Also an overlay. It is far cheaper than the broker was -- 17.6 MB measured --
+# but it is still a service the agent does not need: with `database_url` empty
+# the `sql_query` tool is simply not registered, which is a clean degrade
+# rather than a failure, and a REST-only deployment should not wait for a
+# database to become healthy before it can answer a request.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: minion
+      POSTGRES_USER: minion
+      POSTGRES_DB: minion
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U minion"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minion:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Read-only role is the right posture here; this dev URL is not one.
+      MINION_TOOLS__DATABASE_URL: postgres://minion:minion@postgres/minion

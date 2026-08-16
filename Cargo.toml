@@ -20,6 +20,54 @@ path = "src/main.rs"
 #     stays fully static against musl and the container needs no libssl.
 #   * No TUI/terminal-graphics crates, by design.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Features.
+#
+# `testing` exposes the in-crate test doubles (`ScriptedBrain`, `EchoTool`,
+# `RecordingPublisher`) to integration tests and benchmarks, which are separate
+# compilation units and therefore cannot see `#[cfg(test)]` items. It is enabled
+# by the dev-dependency on this crate below, never by a release build.
+# ---------------------------------------------------------------------------
+[features]
+default = []
+testing = []
+
+# The Kafka connector, as a whole: the consumer trigger, the librdkafka
+# producer, and the model-facing `kafka_publish` tool.
+#
+# **Off by default (F19).** §2.9 traced the job flow and found Kafka nowhere
+# inside it -- the internal queue is a `tokio::sync::mpsc`, the concurrency
+# bound is an in-process `Semaphore`, and Kafka is five `Option`-guarded call
+# sites at the process boundary. A capability most deployments do not use
+# should not be the one every build pays for; librdkafka is one of the two
+# large C builds inside the 18-minute link measured in §2.7.
+#
+# `ssl-vendored` is inside the feature rather than beside it, because "point
+# minion at an external bus" (F17) is only true if the binary can reach a
+# *secured* one -- and every managed Kafka (MSK, Confluent Cloud, Redpanda
+# Cloud, Aiven) requires SASL_SSL. Without it librdkafka rejects
+# `security.protocol=SASL_SSL` at client-construction time, so no amount of
+# `[kafka.extra]` configuration can rescue it: this is a build-time capability.
+#
+# Vendored, not system, OpenSSL: plain `ssl` links libssl dynamically, which
+# breaks the `scratch` runtime stage at container *start* rather than at build
+# time. The Dockerfile's `readelf -d | grep NEEDED` assertion is the acceptance
+# test for that, and it must keep passing.
+#
+# **`rdkafka/sasl` is deliberately excluded**, correcting F18 as written.
+# `rdkafka-sys` maps `sasl` to `gssapi`, which needs the system cyrus-sasl
+# development package -- a build dependency on every developer machine and CI
+# image, for Kerberos. `ssl-vendored` alone compiles librdkafka with
+# `WITH_SASL_SCRAM=1` and `WITH_SASL_OAUTHBEARER=1` (see rdkafka-sys/build.rs),
+# which together with the built-in PLAIN mechanism covers every managed broker
+# listed above. Kerberos deployments opt in separately below.
+kafka = ["dep:rdkafka", "rdkafka/ssl-vendored"]
+
+# Kerberos/GSSAPI on top of the connector. Separate because it needs system
+# cyrus-sasl headers at build time (`libsasl2-dev` / `cyrus-sasl-devel`), which
+# is a real cost to impose on anyone who only needs SCRAM.
+kafka-gssapi = ["kafka", "rdkafka/gssapi-vendored"]
+
 [dependencies]
 
 # --- Async runtime -------------------------------------------------------
@@ -40,9 +88,14 @@ async-trait = "0.1"
 
 # --- LLM engine ----------------------------------------------------------
 # rig-core's defaults are already lean: reqwest + derive + rustls (no native-tls).
+# F6: `rustls` is deliberately absent. `rig-core`'s `rustls` feature expands to
+# `reqwest/rustls`, which reqwest 0.13 defines as
+# `["__rustls-aws-lc-rs", "dep:rustls-platform-verifier", "__rustls"]` -- so
+# asking either crate for "rustls" pins `aws-lc-rs` for the entire graph, on top
+# of the `ring` that sqlx already brought. Both crypto backends were being
+# linked into the binary. TLS is configured once, below, on the reqwest stanza.
 rig-core = { version = "0.41", default-features = false, features = [
     "reqwest",
-    "rustls",
     "derive",
 ] }
 schemars = "1"
@@ -65,8 +118,8 @@ clap = { version = "4.6", default-features = false, features = [
 
 # --- Streaming (Kafka) ---------------------------------------------------
 # `tokio` feature gives the async StreamConsumer / FutureProducer.
-# SSL/SASL are deliberately OFF: no libsasl2 dependency, smaller static build.
-rdkafka = { version = "0.39", default-features = false, features = [
+# Optional: enabled by the `kafka` feature above, which also adds TLS and SASL.
+rdkafka = { version = "0.39", default-features = false, optional = true, features = [
     "tokio",
     "libz",
 ] }
@@ -83,13 +136,40 @@ axum = { version = "0.8", default-features = false, features = [
 ] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
-# --- HTTP client (http_request tool) ------------------------------------
-# HTTP/2 is unconditional in reqwest 0.13 (no `http2` feature); `rustls` pulls in
-# rustls-platform-verifier, which reads the image's CA bundle -- hence distroless/cc.
+# --- HTTP client (http_request tool, LLM providers, MCP) ----------------
+# HTTP/2 is unconditional in reqwest 0.13 (no `http2` feature).
+#
+# F6: `rustls-no-provider` instead of `rustls`. It brings the rustls stack
+# without choosing a crypto backend, which is what lets the whole graph unify on
+# `ring` -- the backend sqlx pulls in regardless -- rather than linking
+# `aws-lc-rs` as well. `aws-lc-sys` is a large C/assembly build and one of the
+# two big C compiles inside the 18-minute release link measured in §2.7;
+# `--features kafka` being off by default (F19) removes the other.
+#
+# **The cost of this choice, which a unit test cannot catch:** with no provider
+# selected at compile time, the process must install one before the first client
+# is built or client construction fails at *runtime*. `main()` does that, and
+# `tests/tls.rs` completes a real handshake to prove it.
+#
+# Trust roots still come from `rustls-platform-verifier`, i.e. the OS store,
+# which is why the image copies a CA bundle in. That is deliberate: it lets an
+# operator mount a corporate root. Compiling roots in with `webpki-roots` would
+# remove the last of the 738 `/etc/ssl/certs` opens F5 found, and take that
+# ability with it -- worth doing behind its own feature, not by default.
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
-    "rustls",
+    "rustls-no-provider",
     "charset",
+] }
+
+# Pinned so the `ring` backend is an explicit choice rather than a transitive
+# accident, and so a future dependency asking for `aws-lc-rs` shows up as a
+# feature-unification change here rather than silently doubling the binary.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
 ] }
 
 # --- Database (sql_query tool) ------------------------------------------
@@ -125,7 +205,33 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 thiserror = "2"
 anyhow = "1"
 
+# --- Allocator (musl only) ----------------------------------------------
+# F8. The shipped static-musl build measured **1.8x the CPU per run** of the
+# same source built against glibc (47.5 ms vs 26.5 ms), and the workload is
+# close to mallocng's worst case: sawtooth allocation of medium and large
+# blocks, from several threads, at LLM cadence. Switching to glibc would be
+# the wrong fix -- it is 4.7 MB fatter per instance in anonymous memory, which
+# is the quantity that actually bounds density. Replacing the allocator keeps
+# the static binary and the `scratch` image and recovers most of the gap.
+#
+# glibc and macOS builds keep their own allocators; this is scoped to the
+# target that has the problem.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [dev-dependencies]
+# A dev-dependency on ourselves is how integration tests and benches get the
+# test doubles: `--features testing` here applies to the test/bench build only.
+minion = { path = ".", features = ["testing"] }
+# Statistically-comfy microbenchmarks. Chosen over criterion for compile time:
+# the perf harness must be cheap enough that people actually run it.
+divan = "0.1"
+# The fake provider the load harness drives (see tests/support/fake_provider.rs).
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+# F6 again, on the dev side: `rustls` here would pin `aws-lc-rs` for every test
+# and benchmark build, which is a several-minute C compile bought for nothing.
+# Cargo features are additive, so this stanza has to agree with the one above.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "charset"] }
 # Oneshot-drive the axum routers in tests without binding a socket.
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
@@ -136,8 +242,50 @@ tempfile = "3"
 # Release profile tuned for a small, fast binary.
 # ---------------------------------------------------------------------------
 [profile.release]
-opt-level = "z"     # optimize for size
+# F7. `opt-level = "z"` measured **30% slower per run** than `opt-level = 3`
+# (29.5/31.0 ms vs 20.5/22.0 ms on an identical workload) in exchange for
+# 6.5 MB of `.text`. That is a bad trade for a density-first deployment,
+# because the CPU saving is per-run and per-instance while the extra text is
+# file-backed: the physical pages are page cache shared by every container
+# running the image on the node, which is why an idle container's cgroup
+# `memory.current` read 1.63 MB against a 7.2 MB VmRSS. Optimize `RssAnon`;
+# treat `.text` as nearly free.
+opt-level = 3
 lto = "fat"         # cross-crate inlining + dead code elimination
 codegen-units = 1   # maximum optimization opportunity
 panic = "abort"     # no unwinding tables
-strip = "symbols"   # drop symbol table from the shipped binary
+# Keep the symbol table. It costs a few hundred KB and its absence actively
+# prevented the analysis in docs/optimization-plan.md from attributing CPU to
+# a function: a fully stripped binary cannot be profiled with `perf`, which is
+# why every figure in §2 is whole-process.
+strip = "debuginfo"
+
+# ---------------------------------------------------------------------------
+# Benchmark profile.
+#
+# Inherits the release profile so the code being measured is optimized code,
+# but relaxes the two settings that make the shipped link take 18 minutes
+# (§2.7). A perf harness nobody can afford to run protects nothing.
+#
+# The consequence, stated so nobody is misled: `cargo bench` numbers are for
+# *comparison between commits*, not for quoting as the shipped binary's cost.
+# Absolute figures come from `tests/footprint.rs` run against the real
+# `--release` artifact, which does use `lto = "fat"` and `codegen-units = 1`.
+# ---------------------------------------------------------------------------
+[profile.bench]
+inherits = "release"
+lto = "thin"
+codegen-units = 4
+strip = false        # divan attributes samples to names; symbols must survive
+debug = "line-tables-only"
+
+# ---------------------------------------------------------------------------
+# Benchmarks (Phase 0 of docs/optimization-plan.md).
+#
+# `harness = false` because divan supplies its own. These are the regression
+# tests for every CPU figure in that document -- a perf finding that nothing
+# measures is a perf finding that comes back.
+# ---------------------------------------------------------------------------
+[[bench]]
+name = "agent"
+harness = false

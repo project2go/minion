@@ -20,12 +20,11 @@
 //! into an immediate, legible error the caller can act on.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use rig_core::completion::AssistantContent;
-use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -49,14 +48,40 @@ pub enum BreakerState {
 /// Deliberately counts *consecutive* failures rather than a rate: an agent
 /// makes few, slow, expensive calls, so a rate window would either need a long
 /// memory or would trip on noise. Five failures in a row is unambiguous.
+///
+/// # F13: why this holds two atomics and takes no lock
+///
+/// The breaker is shared per endpoint across every worker, and the loop touches
+/// it **twice per completion** -- `admit` before, `record_success` after. It
+/// used to hold `open_until: tokio::sync::Mutex<Option<Instant>>`, so every
+/// in-flight run on every worker serialized through one async mutex, twice a
+/// turn, to read an `Option` that is `None` in the overwhelmingly common case.
+/// With the Kafka trigger made concurrent (F2) that is a contention point on
+/// the critical path of every run.
+///
+/// The deadline is therefore an `AtomicU64` of milliseconds since `origin`,
+/// with **0 meaning closed** -- so `admit` is a relaxed load and a compare, and
+/// `record_success` is a store. Nothing here awaits, and nothing here can be a
+/// point of contention.
+///
+/// `origin` is a `tokio::time::Instant` rather than `std::time::Instant` so the
+/// breaker honours a paused test clock; the tests advance time by 31 seconds
+/// rather than sleeping for it.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     threshold: u32,
     cooldown: Duration,
     consecutive_failures: AtomicU32,
-    /// When the breaker may next admit a probe. `None` means it is closed.
-    open_until: Mutex<Option<Instant>>,
+    /// Milliseconds after `origin` at which a probe may be admitted.
+    /// `CLOSED` (0) means the breaker is closed.
+    open_until_ms: AtomicU64,
+    /// Fixed reference point, so a deadline fits in one atomic.
+    origin: Instant,
 }
+
+/// Sentinel for "not open". A real deadline is stored as `elapsed + 1`, so
+/// zero can never collide with a genuine instant.
+const CLOSED: u64 = 0;
 
 impl CircuitBreaker {
     /// `threshold == 0` disables breaking entirely.
@@ -65,7 +90,8 @@ impl CircuitBreaker {
             threshold,
             cooldown,
             consecutive_failures: AtomicU32::new(0),
-            open_until: Mutex::new(None),
+            open_until_ms: AtomicU64::new(CLOSED),
+            origin: Instant::now(),
         }
     }
 
@@ -80,15 +106,24 @@ impl CircuitBreaker {
         self.consecutive_failures.load(Ordering::Relaxed)
     }
 
+    /// Milliseconds since `origin`, offset by one so zero stays a sentinel.
+    fn stamp(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.origin).as_millis() as u64 + 1
+    }
+
+    fn now_stamp(&self) -> u64 {
+        self.stamp(Instant::now())
+    }
+
     /// Current state, resolving an elapsed cooldown to `HalfOpen`.
-    pub async fn state(&self) -> BreakerState {
+    pub fn state(&self) -> BreakerState {
         if self.threshold == 0 {
             return BreakerState::Closed;
         }
-        match *self.open_until.lock().await {
-            None => BreakerState::Closed,
-            Some(until) if Instant::now() >= until => BreakerState::HalfOpen,
-            Some(_) => BreakerState::Open,
+        match self.open_until_ms.load(Ordering::Relaxed) {
+            CLOSED => BreakerState::Closed,
+            until if self.now_stamp() >= until => BreakerState::HalfOpen,
+            _ => BreakerState::Open,
         }
     }
 
@@ -96,46 +131,45 @@ impl CircuitBreaker {
     ///
     /// `Err` carries how long the caller should wait, so the refusal is
     /// actionable rather than merely negative.
-    pub async fn admit(&self, model: &str) -> Result<()> {
+    pub fn admit(&self, model: &str) -> Result<()> {
         if self.threshold == 0 {
             return Ok(());
         }
-        let open_until = *self.open_until.lock().await;
-        match open_until {
-            Some(until) if Instant::now() < until => Err(MinionError::CircuitOpen {
+        let until = self.open_until_ms.load(Ordering::Relaxed);
+        let now = self.now_stamp();
+        if until != CLOSED && now < until {
+            return Err(MinionError::CircuitOpen {
                 model: model.to_string(),
                 consecutive_failures: self.failures(),
-                retry_in_secs: (until - Instant::now()).as_secs().max(1),
-            }),
-            // Closed, or cooled down and ready for a probe.
-            _ => Ok(()),
+                retry_in_secs: (until - now).div_ceil(1000).max(1),
+            });
         }
+        // Closed, or cooled down and ready for a probe.
+        Ok(())
     }
 
     /// Record a success: the endpoint is healthy again.
-    pub async fn record_success(&self) {
+    pub fn record_success(&self) {
         let previous = self.consecutive_failures.swap(0, Ordering::Relaxed);
-        let mut open_until = self.open_until.lock().await;
-        if open_until.is_some() {
+        if self.open_until_ms.swap(CLOSED, Ordering::Relaxed) != CLOSED {
             info!(
                 after_failures = previous,
                 "provider recovered; circuit closed"
             );
         }
-        *open_until = None;
     }
 
     /// Record a failure, opening the breaker once the threshold is reached.
-    pub async fn record_failure(&self) {
+    pub fn record_failure(&self) {
         if self.threshold == 0 {
             return;
         }
         let failures = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if failures >= self.threshold {
-            let mut open_until = self.open_until.lock().await;
             // Re-arm on every failure at or past the threshold, so a failing
             // probe restarts the cooldown instead of admitting a call per tick.
-            *open_until = Some(Instant::now() + self.cooldown);
+            let until = self.stamp(Instant::now() + self.cooldown);
+            self.open_until_ms.store(until, Ordering::Relaxed);
             warn!(
                 failures,
                 cooldown_secs = self.cooldown.as_secs(),
@@ -197,7 +231,7 @@ impl Brain for ResilientBrain {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            self.breaker.admit(self.model_name()).await?;
+            self.breaker.admit(self.model_name())?;
 
             let outcome = match tokio::time::timeout(
                 self.timeout,
@@ -214,13 +248,13 @@ impl Brain for ResilientBrain {
 
             let error = match outcome {
                 Ok(content) => {
-                    self.breaker.record_success().await;
+                    self.breaker.record_success();
                     return Ok(content);
                 }
                 Err(error) => error,
             };
 
-            self.breaker.record_failure().await;
+            self.breaker.record_failure();
 
             // Out of budget, or the failure will repeat identically.
             if attempt > self.max_retries || !error.is_transient() {
@@ -463,21 +497,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_breaker_opens_after_consecutive_failures() {
         let breaker = CircuitBreaker::new(3, Duration::from_secs(30));
-        assert_eq!(breaker.state().await, BreakerState::Closed);
+        assert_eq!(breaker.state(), BreakerState::Closed);
 
-        breaker.record_failure().await;
-        breaker.record_failure().await;
+        breaker.record_failure();
+        breaker.record_failure();
         assert_eq!(
-            breaker.state().await,
+            breaker.state(),
             BreakerState::Closed,
             "under threshold"
         );
-        assert!(breaker.admit("m").await.is_ok());
+        assert!(breaker.admit("m").is_ok());
 
-        breaker.record_failure().await;
-        assert_eq!(breaker.state().await, BreakerState::Open);
+        breaker.record_failure();
+        assert_eq!(breaker.state(), BreakerState::Open);
 
-        let err = breaker.admit("m").await.expect_err("refused");
+        let err = breaker.admit("m").expect_err("refused");
         assert!(matches!(err, MinionError::CircuitOpen { .. }));
         assert!(err.to_string().contains("retry in"), "{err}");
     }
@@ -485,15 +519,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_success_resets_the_failure_count() {
         let breaker = CircuitBreaker::new(3, Duration::from_secs(30));
-        breaker.record_failure().await;
-        breaker.record_failure().await;
-        breaker.record_success().await;
+        breaker.record_failure();
+        breaker.record_failure();
+        breaker.record_success();
         assert_eq!(breaker.failures(), 0);
 
-        breaker.record_failure().await;
-        breaker.record_failure().await;
+        breaker.record_failure();
+        breaker.record_failure();
         assert_eq!(
-            breaker.state().await,
+            breaker.state(),
             BreakerState::Closed,
             "the count restarted, so two failures must not trip a threshold of three"
         );
@@ -502,16 +536,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_breaker_half_opens_after_the_cooldown() {
         let breaker = CircuitBreaker::new(1, Duration::from_secs(30));
-        breaker.record_failure().await;
-        assert!(breaker.admit("m").await.is_err());
+        breaker.record_failure();
+        assert!(breaker.admit("m").is_err());
 
         tokio::time::advance(Duration::from_secs(31)).await;
 
-        assert_eq!(breaker.state().await, BreakerState::HalfOpen);
-        assert!(breaker.admit("m").await.is_ok(), "one probe is allowed");
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+        assert!(breaker.admit("m").is_ok(), "one probe is allowed");
 
-        breaker.record_success().await;
-        assert_eq!(breaker.state().await, BreakerState::Closed);
+        breaker.record_success();
+        assert_eq!(breaker.state(), BreakerState::Closed);
     }
 
     #[tokio::test(start_paused = true)]
@@ -519,23 +553,23 @@ mod tests {
         // Otherwise every subsequent call gets admitted while the endpoint is
         // still down, and the breaker stops protecting anything.
         let breaker = CircuitBreaker::new(1, Duration::from_secs(30));
-        breaker.record_failure().await;
+        breaker.record_failure();
         tokio::time::advance(Duration::from_secs(31)).await;
-        assert!(breaker.admit("m").await.is_ok());
+        assert!(breaker.admit("m").is_ok());
 
-        breaker.record_failure().await;
-        assert_eq!(breaker.state().await, BreakerState::Open);
-        assert!(breaker.admit("m").await.is_err());
+        breaker.record_failure();
+        assert_eq!(breaker.state(), BreakerState::Open);
+        assert!(breaker.admit("m").is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_zero_threshold_disables_breaking() {
         let breaker = CircuitBreaker::new(0, Duration::from_secs(30));
         for _ in 0..100 {
-            breaker.record_failure().await;
+            breaker.record_failure();
         }
-        assert_eq!(breaker.state().await, BreakerState::Closed);
-        assert!(breaker.admit("m").await.is_ok());
+        assert_eq!(breaker.state(), BreakerState::Closed);
+        assert!(breaker.admit("m").is_ok());
     }
 
     #[tokio::test(start_paused = true)]

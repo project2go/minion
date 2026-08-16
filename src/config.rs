@@ -90,7 +90,11 @@ pub struct LlmConfig {
 }
 
 /// Kafka connectivity and topic routing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` and `Serialize` are implemented by hand rather than derived, so that
+/// broker credentials in [`KafkaConfig::extra`] cannot reach a log line, a
+/// config dump, or a console payload. See [`KafkaConfig::redacted_extra`].
+#[derive(Clone, Serialize, Deserialize)]
 pub struct KafkaConfig {
     /// `bootstrap.servers` value.
     #[serde(default = "defaults::brokers")]
@@ -113,9 +117,103 @@ pub struct KafkaConfig {
     /// Publish heartbeats to `monitor_topic` in addition to logging them.
     #[serde(default)]
     pub publish_heartbeat: bool,
-    /// Extra librdkafka properties passed through verbatim.
+    /// Topics the *model* may publish to via the `kafka_publish` tool.
+    ///
+    /// Empty means any topic, which is the historical behaviour. The topic name
+    /// on that tool arrives from the model, which means it arrives from the
+    /// prompt, which means it can arrive from whatever produced the prompt --
+    /// so a deployment on a shared bus should name the topics explicitly.
     #[serde(default)]
+    pub tool_allowed_topics: Vec<String>,
+
+    /// Extra librdkafka properties passed through verbatim.
+    ///
+    /// This is where both the F1 density properties and the `SASL_SSL`
+    /// credentials for a managed broker go. Serialized through
+    /// [`KafkaConfig::redacted_extra`], so a rendered config never carries a
+    /// password even if a future caller renders one.
+    #[serde(default, serialize_with = "serialize_redacted")]
     pub extra: std::collections::BTreeMap<String, String>,
+}
+
+/// Serialize `extra` with credential values replaced.
+fn serialize_redacted<S>(
+    extra: &std::collections::BTreeMap<String, String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(extra.len()))?;
+    for (key, value) in extra {
+        if KafkaConfig::is_secret_property(key) {
+            map.serialize_entry(key, "[redacted]")?;
+        } else {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    map.end()
+}
+
+impl std::fmt::Debug for KafkaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KafkaConfig")
+            .field("brokers", &self.brokers)
+            .field("input_topic", &self.input_topic)
+            .field("output_topic", &self.output_topic)
+            .field("monitor_topic", &self.monitor_topic)
+            .field("group_id", &self.group_id)
+            .field("enabled", &self.enabled)
+            .field("publish_heartbeat", &self.publish_heartbeat)
+            .field("tool_allowed_topics", &self.tool_allowed_topics)
+            .field("extra", &self.redacted_extra())
+            .finish()
+    }
+}
+
+impl KafkaConfig {
+    /// Property names whose values must never be rendered.
+    ///
+    /// F18 puts broker credentials in `extra`. `minion check` does not print it
+    /// today, so nothing leaks *now* -- but the guard rail belongs in the same
+    /// change as the credentials, not in the incident review after a
+    /// `{config:?}` line, a config-dump endpoint or a console payload learns to
+    /// include it.
+    const SECRET_PROPERTIES: &'static [&'static str] = &[
+        "sasl.password",
+        "sasl.username",
+        "sasl.oauthbearer.client.secret",
+        "ssl.key.password",
+        "ssl.keystore.password",
+        "ssl.truststore.password",
+    ];
+
+    /// Whether a librdkafka property name carries a secret.
+    pub fn is_secret_property(key: &str) -> bool {
+        let key = key.to_ascii_lowercase();
+        Self::SECRET_PROPERTIES.contains(&key.as_str())
+            || key.contains("password")
+            || key.contains("secret")
+    }
+
+    /// `extra`, with every credential value replaced by a fixed marker.
+    ///
+    /// The *keys* survive on purpose: "is `sasl.password` set at all" is the
+    /// first question asked when a broker refuses a connection, and answering
+    /// it should not require the value.
+    pub fn redacted_extra(&self) -> std::collections::BTreeMap<String, String> {
+        self.extra
+            .iter()
+            .map(|(key, value)| {
+                if Self::is_secret_property(key) {
+                    (key.clone(), "[redacted]".to_string())
+                } else {
+                    (key.clone(), value.clone())
+                }
+            })
+            .collect()
+    }
 }
 
 /// HTTP surfaces: the `/execute` trigger API and the health/metrics server.
@@ -180,6 +278,24 @@ pub struct ToolsConfig {
     /// Row cap applied to every `sql_query` result set.
     #[serde(default = "defaults::sql_max_rows")]
     pub sql_max_rows: usize,
+
+    /// Connections the `sql_query` pool may open.
+    ///
+    /// F9: this was hardcoded at 5, which is a per-process number multiplied by
+    /// however many minions a node packs -- the whole point of the density
+    /// work. Sixty instances would open 300 connections to a Postgres whose
+    /// default `max_connections` is 100, so density would be capped by the
+    /// database rather than by the agent. Default 2: an agent issues one query
+    /// at a time per run, and runs are bounded by `max_concurrent_runs`.
+    #[serde(default = "defaults::database_max_connections")]
+    pub database_max_connections: u32,
+
+    /// Seconds an idle pooled connection is kept before it is closed.
+    ///
+    /// So a mostly-idle instance releases its share rather than holding it for
+    /// the life of the process.
+    #[serde(default = "defaults::database_idle_timeout_secs")]
+    pub database_idle_timeout_secs: u64,
     /// External MCP servers to connect to at startup.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -195,6 +311,40 @@ pub struct ToolsConfig {
     /// If non-empty, the only tools available process-wide.
     #[serde(default)]
     pub allowed: Vec<String>,
+}
+
+/// Where the skill library lives.
+///
+/// Skills are procedures, not permissions: they tell a model *how* this
+/// operator wants a class of work done, and the model picks the ones that fit
+/// the task at run time. See [`crate::skills`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillsConfig {
+    /// Whether skills are offered at all. Off means no catalogue in the prompt
+    /// and no `skill` tool -- an agent that has never heard of them.
+    #[serde(default = "defaults::bool_true")]
+    pub enabled: bool,
+
+    /// Directories to scan, most specific first. A skill is either
+    /// `<dir>/<name>/SKILL.md` or `<dir>/<name>.md`; the first directory to
+    /// define a name wins, so a project skill can shadow a shared one.
+    #[serde(default = "defaults::skill_dirs")]
+    pub dirs: Vec<String>,
+
+    /// Ceiling on one skill's instruction body. A loaded skill is re-sent every
+    /// turn, so an oversized runbook is truncated rather than allowed to eat
+    /// the context window.
+    #[serde(default = "defaults::max_skill_bytes")]
+    pub max_skill_bytes: usize,
+
+    /// Whether `/<name>` in a prompt invokes that skill, Claude Code style.
+    ///
+    /// On by default: an operator who names the procedure has chosen it, and
+    /// resolving it here saves the turn the model would spend deciding. Turn it
+    /// off where prompts arrive from a source in which a leading slash is
+    /// ordinary text; the `skill` tool is unaffected either way.
+    #[serde(default = "defaults::bool_true")]
+    pub slash_commands: bool,
 }
 
 /// How to reach one MCP server.
@@ -227,6 +377,26 @@ impl McpServerConfig {
     }
 }
 
+/// Where a finished run's envelope is published.
+///
+/// F21. Before this existed the answer was "Kafka, or nowhere", and the
+/// development stack always supplied a broker -- so nobody noticed that a
+/// cron-triggered agent with no broker produced work whose only record was a
+/// log line. Making Kafka opt-in (F19) turns that from a latent gap into a
+/// default one, which is why the sink and the feature ship together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EventSink {
+    /// One JSON line per envelope on stdout. Correct for a container: the
+    /// orchestrator is already collecting it.
+    #[default]
+    Stdout,
+    /// A Kafka topic. Requires a binary built with `--features kafka`.
+    Kafka,
+    /// Discard. A stated choice rather than an accident.
+    None,
+}
+
 /// Observability settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObservabilityConfig {
@@ -255,6 +425,36 @@ pub struct ObservabilityConfig {
     /// still sees how the run got here. Values below 1 are clamped up.
     #[serde(default = "defaults::trace_buffer")]
     pub trace_buffer: usize,
+
+    /// Bytes of any one trace payload retained (a rendered request, a
+    /// completion, a tool result).
+    ///
+    /// F10 made this configurable because it decides the ring's worst case:
+    /// `trace_buffer * trace_detail_bytes`. The default pair is 100 x 2 KB, or
+    /// ~200 KB; the old pair was 500 x 8 KB, and measured 3.6 MB resident.
+    #[serde(default = "defaults::trace_detail_bytes")]
+    pub trace_detail_bytes: usize,
+
+    /// Where run envelopes and heartbeats are published. See [`EventSink`].
+    #[serde(default)]
+    pub sink: EventSink,
+
+    /// Render trace payloads even when no console is connected.
+    ///
+    /// **Off by default, and that is the point (F3).** Rendering the
+    /// conversation to JSON every turn cost 15% of every run's CPU and 3.6 MB
+    /// of RSS in the shipped configuration, for a stream that in almost every
+    /// deployment has no readers. With this off, an event published while
+    /// nobody was streaming is retained with its summary but without its body.
+    ///
+    /// The consequence worth knowing before turning it on or leaving it off:
+    /// `GET /console/log` is a *pull* surface, so it shows summaries for
+    /// anything that happened before someone attached to `GET /console/events`.
+    /// Opening the console page attaches that stream, so the interactive path
+    /// is unaffected. Turn this on when you want `curl /console/log` to carry
+    /// full bodies for runs nobody was watching -- and accept the CPU for it.
+    #[serde(default)]
+    pub trace_detail_always: bool,
 }
 
 /// What a model is *good at*, used to route work to the right endpoint.
@@ -563,7 +763,8 @@ impl TeamConfig {
 /// One agent worker running inside this process.
 ///
 /// Workers are the unit of *isolation*: each has its own filesystem scope, its
-/// own skill set, its own system prompt, and its own model routing. That is what
+/// own toolbelt and skill scope, its own system prompt, and its own model
+/// routing. That is what
 /// makes several of them in one container useful rather than merely parallel --
 /// a "researcher" that cannot write files and a "publisher" that can are
 /// meaningfully different agents, not two copies of one.
@@ -587,7 +788,15 @@ pub struct WorkerConfig {
     #[serde(default)]
     pub description: String,
 
-    /// Capabilities advertised to teammates, e.g. `["sql", "reporting"]`.
+    /// Which skills from the library this worker may load, by name. Empty
+    /// means all of them.
+    ///
+    /// This is a *scope*, not a list of labels: a researcher that may load
+    /// `web-research` but not `release-publishing` cannot be talked into
+    /// following the publishing procedure, because those instructions are
+    /// never reachable from its `skill` tool. The resolved names are also what
+    /// teammates see in the roster, so the advertisement and the capability
+    /// cannot drift apart. See [`crate::skills`].
     #[serde(default)]
     pub skills: Vec<String>,
 
@@ -639,11 +848,19 @@ pub struct WorkerConfig {
 impl WorkerConfig {
     /// A worker equivalent to the top-level single-agent configuration.
     ///
-    /// Synthesized when no `[[workers]]` are declared, so an existing
-    /// deployment keeps behaving exactly as it did before workers existed.
-    pub fn implicit(service_name: &str) -> Self {
+    /// Synthesized when no `[[workers]]` are declared. `replicas` is taken from
+    /// `runtime.max_concurrent_runs` rather than from [`defaults::replicas`],
+    /// because **replicas are the unit of concurrency** and the two defaults
+    /// used to contradict each other (F16): `max_concurrent_runs` defaulted to
+    /// 4, which reads as "this process runs four agents at once", while the
+    /// implicit worker defaulted to one replica -- and a worker runs one task
+    /// at a time. The semaphore can only ever *reduce* concurrency; it cannot
+    /// create any. Measured cost of the fix: ~250 KB per replica, for 6x the
+    /// throughput the configuration already claimed to offer.
+    pub fn implicit(service_name: &str, replicas: usize) -> Self {
         Self {
             name: service_name.to_string(),
+            replicas: replicas.max(1),
             ..serde_json::from_value(serde_json::json!({
                 "name": service_name,
                 "model": serde_json::Value::Null,
@@ -727,6 +944,10 @@ pub struct Config {
     #[serde(default)]
     pub team: TeamConfig,
 
+    /// The skill library every worker draws on.
+    #[serde(default)]
+    pub skills: SkillsConfig,
+
     pub kafka: KafkaConfig,
     pub server: ServerConfig,
     pub cron: CronConfig,
@@ -800,6 +1021,12 @@ mod defaults {
     pub fn sql_max_rows() -> usize {
         500
     }
+    pub fn database_max_connections() -> u32 {
+        2
+    }
+    pub fn database_idle_timeout_secs() -> u64 {
+        300
+    }
     pub fn log_filter() -> String {
         "info,minion=debug".into()
     }
@@ -808,6 +1035,9 @@ mod defaults {
     }
     pub fn trace_buffer() -> usize {
         crate::monitor::trace::DEFAULT_BUFFER
+    }
+    pub fn trace_detail_bytes() -> usize {
+        crate::monitor::trace::DEFAULT_MAX_DETAIL_BYTES
     }
     pub fn shutdown_grace_secs() -> u64 {
         30
@@ -872,6 +1102,12 @@ mod defaults {
     pub fn max_message_bytes() -> usize {
         4 * 1024
     }
+    pub fn skill_dirs() -> Vec<String> {
+        vec!["./skills".into()]
+    }
+    pub fn max_skill_bytes() -> usize {
+        32 * 1024
+    }
     pub fn worker_role() -> String {
         "worker".into()
     }
@@ -903,6 +1139,7 @@ default_via_serde!(ObservabilityConfig);
 default_via_serde!(RuntimeConfig);
 default_via_serde!(ResilienceConfig);
 default_via_serde!(TeamConfig);
+default_via_serde!(SkillsConfig);
 
 impl Default for Config {
     fn default() -> Self {
@@ -915,6 +1152,7 @@ impl Default for Config {
             runtime: RuntimeConfig::default(),
             resilience: ResilienceConfig::default(),
             team: TeamConfig::default(),
+            skills: SkillsConfig::default(),
             kafka: KafkaConfig::default(),
             server: ServerConfig::default(),
             cron: CronConfig::default(),
@@ -981,6 +1219,13 @@ impl Config {
         if self.llm.primary_model.trim().is_empty() {
             return Err(MinionError::Config(
                 "llm.primary_model must not be empty".into(),
+            ));
+        }
+        if self.skills.enabled && self.skills.max_skill_bytes == 0 {
+            return Err(MinionError::Config(
+                "skills.max_skill_bytes must be at least 1; zero truncates every skill to \
+                 nothing, which is indistinguishable from an agent ignoring them"
+                    .into(),
             ));
         }
         if self.observability.heartbeat_secs == 0 {
@@ -1122,6 +1367,27 @@ impl Config {
             }
         }
 
+        // F17/1B.7: with the bundled broker gone, an operator who turns the
+        // trigger on has to say where the bus is. `brokers` defaults to a
+        // localhost address, so an empty value used to mean "connect to
+        // nothing and retry forever" -- a consumer that looks healthy and
+        // receives no work.
+        if self.kafka.enabled && self.kafka.brokers.trim().is_empty() {
+            return Err(MinionError::Config(
+                "kafka.enabled = true but kafka.brokers is empty. Set MINION_KAFKA__BROKERS \
+                 to your bus (e.g. `broker-1:9092`), or leave the trigger off. The default \
+                 deployment no longer bundles a broker."
+                    .into(),
+            ));
+        }
+
+        // F16: not an error -- a deliberately serial deployment is legitimate --
+        // but silence here is what turned a 6x throughput loss into something
+        // nobody noticed for the life of the project.
+        if let Some(advice) = self.concurrency_advice() {
+            tracing::warn!("{advice}");
+        }
+
         // A duplicate MCP server name would make tool namespacing ambiguous.
         let mut seen = std::collections::BTreeSet::new();
         for server in &self.tools.mcp_servers {
@@ -1195,9 +1461,39 @@ impl Config {
     /// deployment's behaviour.
     pub fn effective_workers(&self) -> Vec<WorkerConfig> {
         if self.workers.is_empty() {
-            return vec![WorkerConfig::implicit(&self.service_name)];
+            return WorkerConfig::implicit(&self.service_name, self.runtime.max_concurrent_runs)
+                .expand();
         }
         self.workers.iter().flat_map(WorkerConfig::expand).collect()
+    }
+
+    /// Total worker replicas this configuration will start.
+    ///
+    /// This -- not `max_concurrent_runs` -- is the ceiling on how many agent
+    /// runs can be in flight, because a worker executes one task at a time.
+    pub fn total_replicas(&self) -> usize {
+        self.effective_workers().len()
+    }
+
+    /// Why the configured concurrency cannot be reached, if it cannot.
+    ///
+    /// Returned rather than logged so `check` can print it, `validate` can warn
+    /// with it, and a test can assert on it. An operator who sets
+    /// `max_concurrent_runs = 16` and measures a throughput of one deserves to
+    /// be told which of their two numbers is doing nothing (F16).
+    pub fn concurrency_advice(&self) -> Option<String> {
+        let replicas = self.total_replicas();
+        let cap = self.runtime.max_concurrent_runs;
+        if replicas >= cap {
+            return None;
+        }
+        Some(format!(
+            "runtime.max_concurrent_runs = {cap} but only {replicas} worker replica(s) are \
+             configured, so at most {replicas} run(s) can ever be in flight: a worker executes \
+             one task at a time and the semaphore can only reduce concurrency, never create it. \
+             Raise `replicas` on a [[workers]] entry (they cost ~250 KB each) or lower \
+             `max_concurrent_runs` so the two numbers agree."
+        ))
     }
 
     /// Whether any long-running trigger is enabled.
@@ -1455,6 +1751,121 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // Kafka: optional capability, secured bus, no secrets in renderings
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn the_trigger_refuses_to_start_without_a_bus() {
+        // 1B.7. Failing `check` is the point: this is the preflight that runs
+        // before the container starts consuming anything.
+        let error = Config::from_figment(
+            base()
+                .merge(("kafka.enabled", true))
+                .merge(("kafka.brokers", "")),
+        )
+        .expect_err("an enabled trigger with nowhere to connect must not validate");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("MINION_KAFKA__BROKERS"),
+            "the error must name the knob that fixes it: {message}"
+        );
+    }
+
+    #[test]
+    fn an_external_bus_is_all_the_trigger_needs() {
+        let config = Config::from_figment(
+            base()
+                .merge(("kafka.enabled", true))
+                .merge(("kafka.brokers", "pkc-abc.eu-west-1.aws.confluent.cloud:9092")),
+        )
+        .expect("an external broker address is a complete configuration");
+        assert!(config.kafka.enabled);
+    }
+
+    #[test]
+    fn kafka_config_parses_without_the_feature() {
+        // F19. Config must stay portable across a fleet of mixed builds: a
+        // REST-only binary that refused to parse shared TOML would make the
+        // feature gate a deployment problem instead of a build one.
+        let config = Config::from_figment(
+            base()
+                .merge(("kafka.brokers", "broker:9092"))
+                .merge(("kafka.input_topic", "agent.input"))
+                .merge(("kafka.tool_allowed_topics", vec!["agent.events"])),
+        )
+        .expect("kafka settings parse on every build");
+
+        assert_eq!(config.kafka.brokers, "broker:9092");
+        assert_eq!(config.kafka.tool_allowed_topics, vec!["agent.events"]);
+    }
+
+    #[test]
+    fn kafka_credentials_are_redacted_in_config_rendering() {
+        // F18. Credentials can live in `extra` the moment a secured external
+        // bus is reachable, so the guard rail ships with the capability rather
+        // than after the first `{config:?}` line that includes it.
+        let mut config = KafkaConfig::default();
+        config
+            .extra
+            .insert("sasl.username".into(), "minion".into());
+        config
+            .extra
+            .insert("sasl.password".into(), "hunter2-do-not-log".into());
+        config
+            .extra
+            .insert("security.protocol".into(), "SASL_SSL".into());
+
+        let debug = format!("{config:?}");
+        let json = serde_json::to_string(&config).expect("serializes");
+
+        for rendering in [&debug, &json] {
+            assert!(
+                !rendering.contains("hunter2-do-not-log"),
+                "a credential reached a rendering: {rendering}"
+            );
+            assert!(
+                rendering.contains("sasl.password"),
+                "the *key* must survive -- \"is it set at all\" is the first \
+                 question a broker refusal raises: {rendering}"
+            );
+            assert!(
+                rendering.contains("SASL_SSL"),
+                "non-secret properties must stay legible: {rendering}"
+            );
+        }
+    }
+
+    #[test]
+    fn anything_that_looks_like_a_secret_is_redacted() {
+        // An allowlist of exact property names would miss the next one
+        // librdkafka adds, and a missed one is a credential in a log.
+        assert!(KafkaConfig::is_secret_property("sasl.password"));
+        assert!(KafkaConfig::is_secret_property("SASL.PASSWORD"));
+        assert!(KafkaConfig::is_secret_property("ssl.key.password"));
+        assert!(KafkaConfig::is_secret_property(
+            "sasl.oauthbearer.client.secret"
+        ));
+        assert!(!KafkaConfig::is_secret_property("sasl.mechanisms"));
+        assert!(!KafkaConfig::is_secret_property("bootstrap.servers"));
+    }
+
+    #[test]
+    fn the_default_event_sink_exists_without_a_broker() {
+        // F21: the whole point. A default build must have somewhere to put a
+        // run envelope, or making Kafka optional trades a footprint problem
+        // for a correctness one.
+        let config = Config::from_figment(base()).expect("validates");
+        assert_eq!(config.observability.sink, EventSink::Stdout);
+    }
+
+    #[test]
+    fn the_event_sink_is_settable_from_the_environment_shape() {
+        let config =
+            Config::from_figment(base().merge(("observability.sink", "none"))).expect("validates");
+        assert_eq!(config.observability.sink, EventSink::None);
+    }
+
     // Workers
     // -----------------------------------------------------------------
 
@@ -1463,15 +1874,73 @@ mod tests {
     }
 
     #[test]
-    fn no_declared_workers_yields_one_implicit_worker() {
-        // Backwards compatibility: a config written before workers existed must
-        // still run exactly one agent.
+    fn no_declared_workers_yields_enough_replicas_to_reach_the_concurrency_cap() {
+        // F16. This test previously asserted exactly one implicit worker, which
+        // is what made `max_concurrent_runs = 4` a number that did nothing:
+        // four permits against one worker that runs one task at a time is
+        // indistinguishable from one permit. The defaults now derive from each
+        // other instead of contradicting each other.
         let config = Config::from_figment(base()).expect("validates");
         let workers = config.effective_workers();
-        assert_eq!(workers.len(), 1);
-        assert_eq!(workers[0].name, "minion");
-        assert_eq!(workers[0].role, "worker");
-        assert!(workers[0].accepts_external);
+
+        assert_eq!(
+            workers.len(),
+            config.runtime.max_concurrent_runs,
+            "the implicit worker must be able to reach the configured concurrency"
+        );
+        assert!(workers.iter().all(|w| w.role == "worker"));
+        assert!(workers.iter().all(|w| w.accepts_external));
+        assert!(
+            config.concurrency_advice().is_none(),
+            "the shipped defaults must not warn about themselves"
+        );
+    }
+
+    #[test]
+    fn a_serial_deployment_stays_serial_and_is_told_why() {
+        // Setting the cap to 1 is a legitimate choice (a single-tenant box, a
+        // rate-limited provider), so it must still produce exactly one worker
+        // and no advice.
+        let config = Config::from_figment(base().merge(("runtime.max_concurrent_runs", 1)))
+            .expect("validates");
+        assert_eq!(config.effective_workers().len(), 1);
+        assert_eq!(config.effective_workers()[0].name, "minion");
+        assert!(config.concurrency_advice().is_none());
+    }
+
+    #[test]
+    fn declaring_too_few_replicas_for_the_cap_produces_advice() {
+        // The other half of F16: an operator who *does* declare workers can
+        // still write the contradiction, and gets told which number is inert.
+        let config = Config::from_figment(
+            base()
+                .merge(("workers", vec![worker("solo")]))
+                .merge(("runtime.max_concurrent_runs", 16)),
+        )
+        .expect("validates");
+
+        let advice = config
+            .concurrency_advice()
+            .expect("1 replica against a cap of 16 must be reported");
+        assert!(advice.contains("16"), "name the configured cap: {advice}");
+        assert!(advice.contains('1'), "name the actual replica count: {advice}");
+        assert!(
+            advice.contains("replicas"),
+            "name the knob that fixes it: {advice}"
+        );
+    }
+
+    #[test]
+    fn declared_workers_are_never_silently_replicated() {
+        // An operator who wrote `[[workers]]` chose the topology; deriving
+        // replicas from the cap there would override an explicit decision.
+        let config = Config::from_figment(
+            base()
+                .merge(("workers", vec![worker("solo")]))
+                .merge(("runtime.max_concurrent_runs", 8)),
+        )
+        .expect("validates");
+        assert_eq!(config.effective_workers().len(), 1);
     }
 
     #[test]
@@ -1526,6 +1995,54 @@ mod tests {
             w.resolve_system_prompt("fallback").unwrap(),
             "You research. You never write files."
         );
+    }
+
+    #[test]
+    fn skills_default_to_an_enabled_conventional_directory() {
+        let config = SkillsConfig::default();
+        assert!(config.enabled, "a skills directory should just work");
+        assert_eq!(config.dirs, vec!["./skills"]);
+        assert!(config.max_skill_bytes > 0);
+    }
+
+    #[test]
+    fn skill_directories_are_configurable_and_ordered() {
+        let config = Config::from_figment(base().merge((
+            "skills",
+            serde_json::json!({"dirs": ["./project/skills", "/etc/minion/skills"]}),
+        )))
+        .expect("validates");
+        assert_eq!(
+            config.skills.dirs,
+            vec!["./project/skills", "/etc/minion/skills"],
+            "first listed wins on a name collision, so order is meaningful"
+        );
+    }
+
+    #[test]
+    fn slash_commands_are_on_by_default_and_can_be_switched_off() {
+        // An operator who types the procedure's name has already chosen it, so
+        // the syntax is on out of the box; deployments whose prompts start with
+        // a slash for other reasons can turn it off without losing skills.
+        assert!(SkillsConfig::default().slash_commands);
+
+        let config = Config::from_figment(
+            base().merge(("skills", serde_json::json!({"slash_commands": false}))),
+        )
+        .expect("valid");
+        assert!(!config.skills.slash_commands);
+        assert!(config.skills.enabled, "the tool is a separate switch");
+    }
+
+    #[test]
+    fn a_skills_ceiling_of_zero_is_rejected() {
+        // A zero ceiling silently truncates every skill to nothing, which
+        // looks exactly like an agent ignoring its instructions.
+        let error = Config::from_figment(
+            base().merge(("skills", serde_json::json!({"max_skill_bytes": 0}))),
+        )
+        .expect_err("must not validate");
+        assert!(error.to_string().contains("max_skill_bytes"), "{error}");
     }
 
     #[test]
@@ -1834,6 +2351,39 @@ accepts_external = false
                 .map(|w| w.name.clone())
                 .collect::<Vec<_>>(),
             vec!["lead", "researcher-1", "researcher-2", "publisher"]
+        );
+
+        // The example scopes a worker to named skills. Those names have to
+        // resolve against the skills the repository actually ships, or the
+        // documented deployment starts with a worker missing its procedures.
+        assert!(config.skills.enabled);
+        assert_eq!(config.skills.dirs[0], "./skills");
+        let (library, problems) = crate::skills::SkillLibrary::from_dirs(
+            &[concat!(env!("CARGO_MANIFEST_DIR"), "/skills")],
+            config.skills.max_skill_bytes,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let researcher = config
+            .effective_workers()
+            .into_iter()
+            .find(|w| w.name == "researcher-1")
+            .expect("the example has a researcher");
+        let (scoped, unknown) = library.subset(&researcher.skills);
+        assert!(
+            unknown.is_empty(),
+            "example names a missing skill: {unknown:?}"
+        );
+        assert_eq!(scoped.len(), researcher.skills.len());
+
+        // And the commands the example documents resolve against that scope:
+        // `/incident-triage` in the README has to be a command this deployment
+        // actually answers to.
+        assert!(config.skills.slash_commands);
+        assert_eq!(
+            scoped
+                .expand_invocations("/incident-triage prod is down")
+                .invoked,
+            vec!["incident-triage"]
         );
     }
 

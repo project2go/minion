@@ -61,6 +61,9 @@ pub struct HttpTool {
 
 impl HttpTool {
     pub fn new(allowed_hosts: Vec<String>, timeout_secs: u64) -> Result<Self, HttpError> {
+        // This tool keeps its own client because its timeout policy differs from
+        // the provider client's, so it needs the provider installed too.
+        crate::install_crypto_provider();
         let client = Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
             .user_agent(concat!("minion/", env!("CARGO_PKG_VERSION")))

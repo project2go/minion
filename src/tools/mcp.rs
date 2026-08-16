@@ -1,6 +1,6 @@
 //! `mcp_client` -- dynamically adopt tools from external MCP servers.
 //!
-//! Unlike the built-in skills, MCP tools have no Rust type: their names and
+//! Unlike the built-in tools, MCP tools have no Rust type: their names and
 //! JSON schemas are discovered at runtime over the Model Context Protocol. Each
 //! discovered tool is registered as an individual [`DynTool`], so from the
 //! model's point of view an MCP tool is indistinguishable from a native one --
@@ -149,7 +149,7 @@ pub fn render_content(result: &rmcp::model::CallToolResult) -> String {
 }
 
 /// Open a session to one configured MCP server.
-pub async fn connect(config: &McpServerConfig) -> Result<McpPeer> {
+pub async fn connect(config: &McpServerConfig, http: &reqwest::Client) -> Result<McpPeer> {
     let service = match config {
         McpServerConfig::Stdio { command, args, .. } => {
             let args = args.clone();
@@ -173,10 +173,13 @@ pub async fn connect(config: &McpServerConfig) -> Result<McpPeer> {
             if let Some(token) = bearer_token {
                 transport_config = transport_config.auth_header(token.clone());
             }
-            let transport = StreamableHttpClientTransport::with_client(
-                reqwest::Client::default(),
-                transport_config,
-            );
+            // F5: the shared client, not a fresh one. Each `reqwest::Client`
+            // carries its own rustls config, its own parsed root store and its
+            // own connection pool, so one per MCP server is one trust-store
+            // parse per MCP server -- on a path that already has to survive a
+            // slow startup.
+            let transport =
+                StreamableHttpClientTransport::with_client(http.clone(), transport_config);
 
             ().serve(transport)
                 .await
@@ -195,12 +198,13 @@ pub async fn connect(config: &McpServerConfig) -> Result<McpPeer> {
 pub async fn register_all(
     registry: &mut ToolRegistry,
     servers: &[McpServerConfig],
+    http: &reqwest::Client,
 ) -> Vec<McpPeer> {
     let mut peers = Vec::new();
 
     for server in servers {
         let name = server.name();
-        let peer = match connect(server).await {
+        let peer = match connect(server, http).await {
             Ok(peer) => peer,
             Err(error) => {
                 warn!(server = name, %error, "could not connect to MCP server; skipping");
